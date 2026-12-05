@@ -228,9 +228,15 @@ def test_compiling_again_reuses_the_compiled_program() -> None:
     try:
         first = module.compile()
         first(1.0).block_until_ready()
+        jax.jit(first)(1.0).block_until_ready()
+        charts = module.compile_transformed(logdensity=True)
+        jax.jit(charts.unconstrained)(1.0).block_until_ready()
         before = len(compiles)
         second = flatppl(module.source).compile()
         second(1.0).block_until_ready()
+        jax.jit(module.compile())(1.0).block_until_ready()
+        charts = module.compile_transformed(logdensity=True)
+        jax.jit(charts.unconstrained)(1.0).block_until_ready()
     finally:
         jax.monitoring.unregister_event_duration_listener(count)
     assert before >= 1

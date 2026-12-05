@@ -299,8 +299,11 @@ also covers Dirichlet families. Component counts and cell shapes remain static.
 
 ## Compilation caches
 
-A module caches its exports, so compiling it again with the same options skips
-the Rust compiler. The jitted programs live in one cache for the whole process,
+A module reuses its compiled callable when the options and prepared data match.
+This also applies to the canonical coordinate maps from `compile_transformed()`.
+Repeated `jax.jit(query.compile())` calls can therefore share one executable.
+
+The jitted programs live in one cache for the whole process,
 keyed by StableHLO text, batch axes, shared summary count, `autodiff` and
 `optimize_forward`. A second
 `compile()` of the same query, even from a new module, reuses the compiled XLA

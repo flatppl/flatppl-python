@@ -408,6 +408,34 @@ partition the imported program. Direct Explicit-axis propagation is unsupported.
 [`shard_map`](https://docs.jax.dev/en/latest/_autosummary/jax.pmap.html)
 for new code. Qualification covers four logical CPU devices and two A100 GPUs.
 
+## Run independent chains on one GPU
+
+Batch the whole chain, including warmup, so one GPU evaluates several
+trajectories per launch. Give each chain its own key, initial position and
+adaptation. For a checked target, apply `checkify` to one chain before `vmap`.
+This order supports the dynamic loops in BlackJAX NUTS.
+
+```python
+import jax
+from jax.experimental import checkify
+
+# starts holds four positions, stacked along the leading axis.
+keys = jax.random.split(jax.random.key(42), 4)
+run = jax.jit(jax.vmap(checkify.checkify(run_chain)))
+errors, draws = run(keys, starts)
+errors.throw()
+```
+
+Each output array has a leading chain axis.
+The [four-chain example](examples/blackjax_nuts_vi.rst)
+defines `run_chain`. For targets without runtime checks, use `jax.jit(jax.vmap(run_chain))`.
+
+On a GH200, four float64 chains took 31.9 ms for a Gaussian process and
+24.8 ms for a 32,768-observation mixture. Four concurrent single-chain calls
+took 112.8 and 93.5 ms respectively. These warmed timings cover 16 NUTS
+transitions per chain with matching integration counts. On four Grace CPU
+cores, concurrent single-chain calls were faster for both models.
+
 ## Keep dynamic GPU loops on the device
 
 XLA's default GPU execution can copy a loop-condition Boolean to the CPU and

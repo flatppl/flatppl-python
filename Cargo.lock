@@ -737,9 +737,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "flatppl-autodiff"
+version = "0.1.0"
+source = "git+https://github.com/flatppl/flatppl-rust?rev=f5fc69bda81cf88a32769d85b856186d8a6ba0bf#f5fc69bda81cf88a32769d85b856186d8a6ba0bf"
+dependencies = [
+ "egglog",
+ "flatppl-core",
+ "flatppl-determinizer",
+ "flatppl-infer",
+]
+
+[[package]]
 name = "flatppl-bundle"
 version = "0.1.0"
-source = "git+https://github.com/flatppl/flatppl-rust?rev=29a3b82bbb9b72694eac5b493a31420efbd8e21d#29a3b82bbb9b72694eac5b493a31420efbd8e21d"
+source = "git+https://github.com/flatppl/flatppl-rust?rev=f5fc69bda81cf88a32769d85b856186d8a6ba0bf#f5fc69bda81cf88a32769d85b856186d8a6ba0bf"
 dependencies = [
  "flatppl-core",
  "flatppl-syntax",
@@ -751,25 +762,39 @@ dependencies = [
 [[package]]
 name = "flatppl-convert"
 version = "0.1.0"
-source = "git+https://github.com/flatppl/flatppl-rust?rev=29a3b82bbb9b72694eac5b493a31420efbd8e21d#29a3b82bbb9b72694eac5b493a31420efbd8e21d"
+source = "git+https://github.com/flatppl/flatppl-rust?rev=f5fc69bda81cf88a32769d85b856186d8a6ba0bf#f5fc69bda81cf88a32769d85b856186d8a6ba0bf"
 dependencies = [
  "flatppl-core",
 ]
 
 [[package]]
+name = "flatppl-coordinates"
+version = "0.1.0"
+source = "git+https://github.com/flatppl/flatppl-rust?rev=f5fc69bda81cf88a32769d85b856186d8a6ba0bf#f5fc69bda81cf88a32769d85b856186d8a6ba0bf"
+dependencies = [
+ "flatppl-core",
+ "serde",
+]
+
+[[package]]
 name = "flatppl-core"
 version = "0.1.0"
-source = "git+https://github.com/flatppl/flatppl-rust?rev=29a3b82bbb9b72694eac5b493a31420efbd8e21d#29a3b82bbb9b72694eac5b493a31420efbd8e21d"
+source = "git+https://github.com/flatppl/flatppl-rust?rev=f5fc69bda81cf88a32769d85b856186d8a6ba0bf#f5fc69bda81cf88a32769d85b856186d8a6ba0bf"
+dependencies = [
+ "ron",
+ "serde",
+]
 
 [[package]]
 name = "flatppl-data"
 version = "0.1.0"
-source = "git+https://github.com/flatppl/flatppl-rust?rev=29a3b82bbb9b72694eac5b493a31420efbd8e21d#29a3b82bbb9b72694eac5b493a31420efbd8e21d"
+source = "git+https://github.com/flatppl/flatppl-rust?rev=f5fc69bda81cf88a32769d85b856186d8a6ba0bf#f5fc69bda81cf88a32769d85b856186d8a6ba0bf"
 dependencies = [
  "arrow-array",
  "arrow-ipc",
  "arrow-schema",
  "csv",
+ "flatppl-core",
  "half",
  "serde",
  "serde_json",
@@ -778,8 +803,9 @@ dependencies = [
 [[package]]
 name = "flatppl-determinizer"
 version = "0.1.0"
-source = "git+https://github.com/flatppl/flatppl-rust?rev=29a3b82bbb9b72694eac5b493a31420efbd8e21d#29a3b82bbb9b72694eac5b493a31420efbd8e21d"
+source = "git+https://github.com/flatppl/flatppl-rust?rev=f5fc69bda81cf88a32769d85b856186d8a6ba0bf#f5fc69bda81cf88a32769d85b856186d8a6ba0bf"
 dependencies = [
+ "flatppl-convert",
  "flatppl-core",
  "flatppl-infer",
  "flatppl-model-analysis",
@@ -789,7 +815,7 @@ dependencies = [
 [[package]]
 name = "flatppl-fileaccess"
 version = "0.1.0"
-source = "git+https://github.com/flatppl/flatppl-rust?rev=29a3b82bbb9b72694eac5b493a31420efbd8e21d#29a3b82bbb9b72694eac5b493a31420efbd8e21d"
+source = "git+https://github.com/flatppl/flatppl-rust?rev=f5fc69bda81cf88a32769d85b856186d8a6ba0bf#f5fc69bda81cf88a32769d85b856186d8a6ba0bf"
 dependencies = [
  "dirs",
  "flatppl-core",
@@ -802,12 +828,11 @@ dependencies = [
 [[package]]
 name = "flatppl-formula"
 version = "0.1.0"
-source = "git+https://github.com/flatppl/flatppl-rust?rev=29a3b82bbb9b72694eac5b493a31420efbd8e21d#29a3b82bbb9b72694eac5b493a31420efbd8e21d"
+source = "git+https://github.com/flatppl/flatppl-rust?rev=f5fc69bda81cf88a32769d85b856186d8a6ba0bf#f5fc69bda81cf88a32769d85b856186d8a6ba0bf"
 dependencies = [
  "flatppl-convert",
  "flatppl-core",
  "flatppl-data",
- "flatppl-determinizer",
  "flatppl-infer",
  "flatppl-syntax",
  "nalgebra",
@@ -818,17 +843,19 @@ dependencies = [
 [[package]]
 name = "flatppl-host"
 version = "0.1.0"
-source = "git+https://github.com/flatppl/flatppl-rust?rev=29a3b82bbb9b72694eac5b493a31420efbd8e21d#29a3b82bbb9b72694eac5b493a31420efbd8e21d"
+source = "git+https://github.com/flatppl/flatppl-rust?rev=f5fc69bda81cf88a32769d85b856186d8a6ba0bf#f5fc69bda81cf88a32769d85b856186d8a6ba0bf"
 dependencies = [
+ "flatppl-autodiff",
  "flatppl-bundle",
+ "flatppl-coordinates",
  "flatppl-core",
  "flatppl-data",
  "flatppl-determinizer",
  "flatppl-fileaccess",
  "flatppl-formula",
- "flatppl-hs3",
  "flatppl-infer",
  "flatppl-mathdoc",
+ "flatppl-pyhf",
  "flatppl-stablehlo",
  "flatppl-syntax",
  "serde",
@@ -837,21 +864,9 @@ dependencies = [
 ]
 
 [[package]]
-name = "flatppl-hs3"
-version = "0.1.0"
-source = "git+https://github.com/flatppl/flatppl-rust?rev=29a3b82bbb9b72694eac5b493a31420efbd8e21d#29a3b82bbb9b72694eac5b493a31420efbd8e21d"
-dependencies = [
- "flatppl-convert",
- "flatppl-core",
- "flatppl-syntax",
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "flatppl-infer"
 version = "0.1.0"
-source = "git+https://github.com/flatppl/flatppl-rust?rev=29a3b82bbb9b72694eac5b493a31420efbd8e21d#29a3b82bbb9b72694eac5b493a31420efbd8e21d"
+source = "git+https://github.com/flatppl/flatppl-rust?rev=f5fc69bda81cf88a32769d85b856186d8a6ba0bf#f5fc69bda81cf88a32769d85b856186d8a6ba0bf"
 dependencies = [
  "flatppl-core",
  "ron",
@@ -861,7 +876,7 @@ dependencies = [
 [[package]]
 name = "flatppl-mathdoc"
 version = "0.1.0"
-source = "git+https://github.com/flatppl/flatppl-rust?rev=29a3b82bbb9b72694eac5b493a31420efbd8e21d#29a3b82bbb9b72694eac5b493a31420efbd8e21d"
+source = "git+https://github.com/flatppl/flatppl-rust?rev=f5fc69bda81cf88a32769d85b856186d8a6ba0bf#f5fc69bda81cf88a32769d85b856186d8a6ba0bf"
 dependencies = [
  "flatppl-core",
  "flatppl-fileaccess",
@@ -872,7 +887,7 @@ dependencies = [
 [[package]]
 name = "flatppl-model-analysis"
 version = "0.1.0"
-source = "git+https://github.com/flatppl/flatppl-rust?rev=29a3b82bbb9b72694eac5b493a31420efbd8e21d#29a3b82bbb9b72694eac5b493a31420efbd8e21d"
+source = "git+https://github.com/flatppl/flatppl-rust?rev=f5fc69bda81cf88a32769d85b856186d8a6ba0bf#f5fc69bda81cf88a32769d85b856186d8a6ba0bf"
 dependencies = [
  "flatppl-core",
  "flatppl-infer",
@@ -881,12 +896,24 @@ dependencies = [
 [[package]]
 name = "flatppl-optimise"
 version = "0.1.0"
-source = "git+https://github.com/flatppl/flatppl-rust?rev=29a3b82bbb9b72694eac5b493a31420efbd8e21d#29a3b82bbb9b72694eac5b493a31420efbd8e21d"
+source = "git+https://github.com/flatppl/flatppl-rust?rev=f5fc69bda81cf88a32769d85b856186d8a6ba0bf#f5fc69bda81cf88a32769d85b856186d8a6ba0bf"
 dependencies = [
  "egglog",
  "flatppl-core",
  "flatppl-infer",
  "getrandom 0.3.4",
+]
+
+[[package]]
+name = "flatppl-pyhf"
+version = "0.1.0"
+source = "git+https://github.com/flatppl/flatppl-rust?rev=f5fc69bda81cf88a32769d85b856186d8a6ba0bf#f5fc69bda81cf88a32769d85b856186d8a6ba0bf"
+dependencies = [
+ "flatppl-convert",
+ "flatppl-core",
+ "flatppl-syntax",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -900,7 +927,7 @@ dependencies = [
 [[package]]
 name = "flatppl-python-api"
 version = "0.1.0"
-source = "git+https://github.com/flatppl/flatppl-rust?rev=29a3b82bbb9b72694eac5b493a31420efbd8e21d#29a3b82bbb9b72694eac5b493a31420efbd8e21d"
+source = "git+https://github.com/flatppl/flatppl-rust?rev=f5fc69bda81cf88a32769d85b856186d8a6ba0bf#f5fc69bda81cf88a32769d85b856186d8a6ba0bf"
 dependencies = [
  "flatppl-host",
  "pyo3",
@@ -910,7 +937,7 @@ dependencies = [
 [[package]]
 name = "flatppl-stablehlo"
 version = "0.1.0"
-source = "git+https://github.com/flatppl/flatppl-rust?rev=29a3b82bbb9b72694eac5b493a31420efbd8e21d#29a3b82bbb9b72694eac5b493a31420efbd8e21d"
+source = "git+https://github.com/flatppl/flatppl-rust?rev=f5fc69bda81cf88a32769d85b856186d8a6ba0bf#f5fc69bda81cf88a32769d85b856186d8a6ba0bf"
 dependencies = [
  "flatppl-core",
  "flatppl-determinizer",
@@ -922,7 +949,7 @@ dependencies = [
 [[package]]
 name = "flatppl-syntax"
 version = "0.1.0"
-source = "git+https://github.com/flatppl/flatppl-rust?rev=29a3b82bbb9b72694eac5b493a31420efbd8e21d#29a3b82bbb9b72694eac5b493a31420efbd8e21d"
+source = "git+https://github.com/flatppl/flatppl-rust?rev=f5fc69bda81cf88a32769d85b856186d8a6ba0bf#f5fc69bda81cf88a32769d85b856186d8a6ba0bf"
 dependencies = [
  "flatppl-core",
 ]

@@ -97,6 +97,9 @@ tagged release.
 
 ### Changed
 
+- CPU queries use native convolution for bounded real windows and reuse fixed
+  observed counts in float64 negative binomial scores.
+
 - GPU queries compiled for autodiff use blocked matrix products for gradients
   of weighted renewal scans with 65–128 steps. `autodiff=False` uses the dense
   forward calculation.

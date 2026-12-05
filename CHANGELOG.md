@@ -97,6 +97,10 @@ tagged release.
 
 ### Changed
 
+- GPU queries compiled for autodiff use blocked matrix products for gradients
+  of weighted renewal scans with 65–128 steps. `autodiff=False` uses the dense
+  forward calculation.
+
 - GPU derivatives of queries with loops can compute scalar reductions before
   packing their results alongside vector gradients.
 

@@ -7,6 +7,7 @@ from collections import Counter, OrderedDict
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import partial
+from math import prod
 from types import MappingProxyType
 from typing import Any, Literal, cast
 
@@ -40,7 +41,7 @@ type _Call = Callable[..., tuple[jax.Array, ...]]
 # alive, because its batching rule exports from that module.
 PROGRAM_CACHE_SIZE = 256
 _OPERATION = re.compile(r'(?:= |^\s+)"?stablehlo\.([a-z_]+)', re.MULTILINE)
-_programs: OrderedDict[tuple[str, Axes, int, bool, bool], _Call] = OrderedDict()
+_programs: OrderedDict[tuple[str, Axes, int, bool, bool, bool], _Call] = OrderedDict()
 
 
 def float_dtype(dtype: DTypeLike) -> str:
@@ -269,18 +270,26 @@ def _compiled_call(
     autodiff: bool,
     optimize_forward: bool,
     prepared_count: int,
+    gpu: bool,
 ) -> _Call:
+    input_sizes = {
+        leaf["index"]: prod(leaf["shape"])
+        for item in exported["inputs"]
+        for leaf in _leaves(item["value"])
+    }
+
     def specialize(shape: tuple[int, ...], input_axes: Axes) -> _Call:
         specialization = exported if not shape else export_batch(shape, input_axes)
         source = specialization["stablehlo"]
         # An explicit score may have the same source and allow its summary
         # arguments to be mapped. A fixed-data score shares them across cells.
-        key = (source, input_axes, prepared_count, autodiff, optimize_forward)
+        key = (source, input_axes, prepared_count, autodiff, optimize_forward, gpu)
         cached = _programs.get(key)
         if cached is not None:
             _programs.move_to_end(key)
             return cached
         has_complex = "complex<" in source
+        gpu_loop = gpu and "stablehlo.while" in source
 
         @jax.jit  # pyright: ignore[reportUnknownMemberType]
         def raw(*args: jax.Array) -> tuple[jax.Array, ...]:
@@ -347,10 +356,17 @@ def _compiled_call(
                     args[i] = value
                 return evaluate(*args)  # pyright: ignore[reportUnknownVariableType]
 
+            directions = tuple(tangents[i] for i in active)
+            if gpu_loop:
+                # Packing reductions from a loop beside a vector can serialize
+                # their work in one GPU block. Straight-line kernels fuse well.
+                sizes = [input_sizes[i] for i in active if i in input_sizes]
+                if 1 in sizes and max(sizes) >= 32:
+                    directions = jax.lax.optimization_barrier(directions)  # pyright: ignore[reportUnknownMemberType]
             outputs, derivatives = jax.jvp(  # pyright: ignore[reportUnknownMemberType]
                 differentiate,
                 tuple(primals[i] for i in active),
-                tuple(tangents[i] for i in active),
+                directions,
             )
             # Discrete results, including device status, have no tangent space.
             # Enzyme returns integer zeros; JAX custom JVPs require float0.
@@ -377,8 +393,7 @@ def _compiled_call(
             _programs.popitem(last=False)
         return program
 
-    count = sum(1 for item in exported["inputs"] for _ in _leaves(item["value"]))
-    return specialize((), ((),) * (count + prepared_count))
+    return specialize((), ((),) * (len(input_sizes) + prepared_count))
 
 
 def run_preparation(preparation: Export) -> tuple[jax.Array, ...] | None:
@@ -509,6 +524,7 @@ class CompiledFunction:
         *,
         autodiff: bool,
         export_batch: ExportBatch,
+        target: Literal["cpu", "gpu"] = "cpu",
         summaries: tuple[jax.Array, ...] = (),
         optimize_forward: bool = False,
         gradient: bool = False,
@@ -538,7 +554,12 @@ class CompiledFunction:
             )
 
         call = _compiled_call(
-            exported, export_batch, autodiff, optimize_forward, len(summaries)
+            exported,
+            export_batch,
+            autodiff,
+            optimize_forward,
+            len(summaries),
+            target == "gpu",
         )
         nan_index = check_index = None
         if status := exported.get("runtime_status"):

@@ -304,7 +304,7 @@ This also applies to the canonical coordinate maps from `compile_transformed()`.
 Repeated `jax.jit(query.compile())` calls can therefore share one executable.
 
 The jitted programs live in one cache for the whole process,
-keyed by StableHLO text, batch axes, shared summary count, `autodiff` and
+keyed by StableHLO text, lowering target, batch axes, shared summary count, `autodiff` and
 `optimize_forward`. A second
 `compile()` of the same query, even from a new module, reuses the compiled XLA
 program. The cache holds up to 256 programs, one per unbatched query and one per

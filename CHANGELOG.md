@@ -97,6 +97,9 @@ tagged release.
 
 ### Changed
 
+- GPU derivatives of queries with loops can compute scalar reductions before
+  packing their results alongside vector gradients.
+
 - GPU queries skip later scan segments once the state has converged. The JAX
   guide shows how to batch independent chains on one GPU.
 - Both negative binomial parameterizations use their exact log probability

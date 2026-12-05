@@ -97,6 +97,10 @@ tagged release.
 
 ### Changed
 
+- Unconstrained log densities return `-inf` with a zero gradient when a chart
+  overflows or rounds outside its declared support. Finite coordinates that
+  round to a simplex boundary retain their log-Jacobian and its gradient.
+
 - Repeated query compilation reuses JAX callables and canonical coordinate maps.
   Query calls skip redundant conversions for JAX arrays with the required dtype.
 

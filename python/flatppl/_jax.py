@@ -289,6 +289,7 @@ def _compiled_call(
             _programs.move_to_end(key)
             return cached
         has_complex = "complex<" in source
+        gpu_loop = gpu and "stablehlo.while" in source
 
         @jax.jit  # pyright: ignore[reportUnknownMemberType]
         def raw(*args: jax.Array) -> tuple[jax.Array, ...]:
@@ -356,9 +357,9 @@ def _compiled_call(
                 return evaluate(*args)  # pyright: ignore[reportUnknownVariableType]
 
             directions = tuple(tangents[i] for i in active)
-            if gpu:
-                # Packing scalar reductions beside a vector can serialize their
-                # work in one GPU block. Fence that pack for warp-sized vectors.
+            if gpu_loop:
+                # Packing reductions from a loop beside a vector can serialize
+                # their work in one GPU block. Straight-line kernels fuse well.
                 sizes = [input_sizes[i] for i in active if i in input_sizes]
                 if 1 in sizes and max(sizes) >= 32:
                     directions = jax.lax.optimization_barrier(directions)  # pyright: ignore[reportUnknownMemberType]

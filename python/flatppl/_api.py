@@ -1163,6 +1163,7 @@ class Module:
 
         function = CompiledFunction(
             exported,
+            target=target_name,
             summaries=summaries,
             autodiff=autodiff,
             export_batch=export_batch,

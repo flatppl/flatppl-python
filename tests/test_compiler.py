@@ -11,6 +11,26 @@ import pytest
 from flatppl import CompilationError, flatppl
 
 
+def test_mixed_width_gradient_respects_lowering_target() -> None:
+    model = flatppl("""
+        a = elementof(reals)
+        x = elementof(cartpow(reals, 40))
+        inputs = (a, x)
+        outputs = a * sum(x .* x)
+    """)
+    a = jnp.float32(0.5)
+    x = jnp.arange(40, dtype=jnp.float32)
+    for target in ("gpu", "cpu"):
+        function = model.compile(target=target)
+        gradient = jax.jit(jax.grad(function, argnums=(0, 1)))
+        assert ("stablehlo.optimization_barrier" in gradient.lower(a, x).as_text()) == (
+            target == "gpu"
+        )
+        scalar, vector = gradient(a, x)
+        np.testing.assert_allclose(scalar, jnp.sum(x * x))
+        np.testing.assert_allclose(vector, x)
+
+
 def test_matrix_exponential_zero_and_noncommuting_derivatives() -> None:
     from jax.experimental import checkify
 

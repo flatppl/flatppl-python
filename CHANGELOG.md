@@ -97,6 +97,11 @@ tagged release.
 
 ### Changed
 
+- GPU queries skip later scan segments once the state has converged. The JAX
+  guide shows how to batch independent chains on one GPU.
+- Both negative binomial parameterizations preserve the shape derivative at
+  zero counts.
+
 - Unconstrained log densities return `-inf` with a zero gradient when a chart
   overflows or rounds outside its declared support. Finite coordinates that
   round to a simplex boundary retain their log-Jacobian and its gradient.

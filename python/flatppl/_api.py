@@ -1097,6 +1097,11 @@ class Module:
             else (integration.rtol, integration.atol, integration.max_intervals)
         )
 
+        # A batching rule needs the native module and its exports. Holding self
+        # here would keep every cached Python callable alive through JAX.
+        native = self._native
+        exports = self._exports
+
         def export(prepare: bool, batch: Batch | None = None) -> Export:
             key = (
                 dtype_name,
@@ -1107,10 +1112,10 @@ class Module:
                 sufficient_statistics,
                 prepare,
             )
-            if key not in self._exports:
+            if key not in exports:
                 result: Export = json.loads(
                     native_call(
-                        self._native.export,
+                        native.export,
                         dtype_name,
                         autodiff,
                         settings,
@@ -1123,8 +1128,8 @@ class Module:
                 if batch is not None:
                     # Every batch shares the scalar preparation and its values.
                     result.pop("preparation", None)
-                return self._exports.setdefault(key, result)
-            return self._exports[key]
+                return exports.setdefault(key, result)
+            return exports[key]
 
         prepare = prepare_fixed_data and sufficient_statistics
         exported = export(prepare)

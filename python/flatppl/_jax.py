@@ -308,7 +308,8 @@ def _compiled_call(
                 )
                 for mapped, old in zip(in_batched, input_axes, strict=True)
             )
-            result = specialize((size, *shape), axes)(*args)
+            # JAX maps the outer result mask over the batched return values.
+            result = specialize((size, *shape), axes)(None, *args)
             return result, tuple(True for _ in result)
 
         call = jax.custom_jvp(mapped)
@@ -360,7 +361,17 @@ def _compiled_call(
                 for output, derivative in zip(outputs, derivatives, strict=True)
             )
 
-        program: _Call = jax.jit(call)  # pyright: ignore[reportUnknownMemberType]
+        def evaluate(
+            status_index: int | None, *args: jax.Array
+        ) -> tuple[jax.Array, ...]:
+            values = call(*args)
+            return (
+                values
+                if status_index is None
+                else _mask_parameters(values, status_index)
+            )
+
+        program: _Call = jax.jit(evaluate, static_argnums=0)  # pyright: ignore[reportUnknownMemberType]
         _programs[key] = program
         if len(_programs) > PROGRAM_CACHE_SIZE:
             _programs.popitem(last=False)
@@ -398,11 +409,9 @@ def _nan_where(invalid: jax.Array, leaf: jax.Array) -> jax.Array:
     return jnp.where(mask, jnp.nan, leaf)
 
 
-@partial(jax.jit, static_argnums=(0, 1))  # pyright: ignore[reportUnknownMemberType]
 def _mask_parameters(
-    call: _Call, status_index: int, *args: jax.Array
+    values: tuple[jax.Array, ...], status_index: int
 ) -> tuple[jax.Array, ...]:
-    values = call(*args)
     invalid = values[status_index] == PARAMETER_OUTSIDE_SET
     return tuple(
         jnp.where(invalid, 0, value)
@@ -531,11 +540,11 @@ class CompiledFunction:
         call = _compiled_call(
             exported, export_batch, autodiff, optimize_forward, len(summaries)
         )
-        check_index = None
+        nan_index = check_index = None
         if status := exported.get("runtime_status"):
             codes = set(status.get("codes", range(1, 10)))
             if checks == "nan" and PARAMETER_OUTSIDE_SET in codes:
-                call = partial(_mask_parameters, call, status["index"])  # pyright: ignore[reportUnknownVariableType]
+                nan_index = status["index"]
                 codes.remove(PARAMETER_OUTSIDE_SET)
             if codes:
                 check_index = status["index"]
@@ -547,7 +556,7 @@ class CompiledFunction:
             None if preparation is None else preparation["stablehlo"],
         )
         object.__setattr__(self, "schema", schema)
-        object.__setattr__(self, "_call", call)
+        object.__setattr__(self, "_call", partial(call, nan_index))
         object.__setattr__(self, "_input_count", len(inputs))
         object.__setattr__(self, "_requires_x64", requires_x64)
         object.__setattr__(self, "_gradient", gradient)

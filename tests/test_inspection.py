@@ -1,6 +1,8 @@
 """Binding metadata, parameters, literal readback, reprs and shared programs."""
 
+import gc
 import math
+import weakref
 
 import jax
 import jax.numpy as jnp
@@ -242,6 +244,24 @@ def test_compiling_again_reuses_the_compiled_program() -> None:
     assert before >= 1
     assert len(compiles) == before
     assert float(second(0.0)) == 3.0
+
+
+def test_eviction_releases_a_compiled_query() -> None:
+    from flatppl._jax import _programs  # pyright: ignore[reportPrivateUsage]
+
+    module = flatppl("""
+        sigma = external(reals)
+        inputs = sigma
+        outputs = logdensityof(Normal(42.25, sigma), 1.0)
+    """)
+    score = module.compile()
+    score(1.0).block_until_ready()
+    module_ref = weakref.ref(module)
+    program_ref = weakref.ref(_programs.popitem()[1])
+    del module, score
+    gc.collect()
+    assert module_ref() is None
+    assert program_ref() is None
 
 
 def test_locations_name_the_module_source_label() -> None:

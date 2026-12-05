@@ -97,6 +97,9 @@ tagged release.
 
 ### Changed
 
+- Repeated query compilation reuses JAX callables and canonical coordinate maps.
+  Query calls skip redundant conversions for JAX arrays with the required dtype.
+
 - Matrix likelihoods pair each observation with its parameter when a
   higher-order function computes that parameter.
 

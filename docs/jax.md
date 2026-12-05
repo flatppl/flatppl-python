@@ -299,15 +299,18 @@ also covers Dirichlet families. Component counts and cell shapes remain static.
 
 ## Compilation caches
 
-A module caches its exports, so compiling it again with the same options skips
-the Rust compiler. The jitted programs live in one cache for the whole process,
+A module reuses its compiled callable when the options and prepared data match.
+This also applies to the canonical coordinate maps from `compile_transformed()`.
+Repeated `jax.jit(query.compile())` calls can therefore share one executable.
+
+The jitted programs live in one cache for the whole process,
 keyed by StableHLO text, batch axes, shared summary count, `autodiff` and
 `optimize_forward`. A second
 `compile()` of the same query, even from a new module, reuses the compiled XLA
 program. The cache holds up to 256 programs, one per unbatched query and one per
-batch shape, and drops the least recently used first. A cached program keeps
-the module that built it alive. Queries that `Module.query` builds again over
-the same model produce the same text and share one program.
+batch shape, and drops the least recently used first. A cached program retains
+its native module for batch compilation. Queries that `Module.query` builds
+again over the same model produce the same text and share one program.
 
 JAX's persistent compilation cache also works for these programs. Set it up
 before the first compilation:

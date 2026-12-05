@@ -80,6 +80,13 @@ def pack_tensor(
 ) -> jax.Array:
     """Convert a tensor without silently narrowing integers or discarding complex parts."""
     dtype = jnp.dtype(dtype_name)
+    if (
+        isinstance(value, jax.Array)
+        and value.dtype == dtype
+        and not value.weak_type
+        and dtype == jax.dtypes.canonicalize_dtype(dtype)
+    ):
+        return value
     if dtype.kind in "iu" and not any(
         isinstance(leaf, (jax.Array, Tracer)) for leaf in jax.tree.leaves(value)
     ):
@@ -301,7 +308,8 @@ def _compiled_call(
                 )
                 for mapped, old in zip(in_batched, input_axes, strict=True)
             )
-            result = specialize((size, *shape), axes)(*args)
+            # JAX maps the outer result mask over the batched return values.
+            result = specialize((size, *shape), axes)(None, *args)
             return result, tuple(True for _ in result)
 
         call = jax.custom_jvp(mapped)
@@ -353,7 +361,17 @@ def _compiled_call(
                 for output, derivative in zip(outputs, derivatives, strict=True)
             )
 
-        program: _Call = jax.jit(call)  # pyright: ignore[reportUnknownMemberType]
+        def evaluate(
+            status_index: int | None, *args: jax.Array
+        ) -> tuple[jax.Array, ...]:
+            values = call(*args)
+            return (
+                values
+                if status_index is None
+                else _mask_parameters(values, status_index)
+            )
+
+        program: _Call = jax.jit(evaluate, static_argnums=0)  # pyright: ignore[reportUnknownMemberType]
         _programs[key] = program
         if len(_programs) > PROGRAM_CACHE_SIZE:
             _programs.popitem(last=False)
@@ -389,6 +407,18 @@ def _nan_where(invalid: jax.Array, leaf: jax.Array) -> jax.Array:
         return leaf
     mask = jnp.reshape(invalid, invalid.shape + (1,) * (leaf.ndim - invalid.ndim))
     return jnp.where(mask, jnp.nan, leaf)
+
+
+def _mask_parameters(
+    values: tuple[jax.Array, ...], status_index: int
+) -> tuple[jax.Array, ...]:
+    invalid = values[status_index] == PARAMETER_OUTSIDE_SET
+    return tuple(
+        jnp.where(invalid, 0, value)
+        if i == status_index
+        else _nan_where(invalid, value)
+        for i, value in enumerate(values)
+    )
 
 
 def _check_status(error: jax.Array) -> None:
@@ -470,7 +500,7 @@ class CompiledFunction:
     _input_count: int = field(repr=False)
     _requires_x64: bool = field(repr=False)
     _gradient: bool = field(repr=False)
-    _checks: str = field(repr=False)
+    _check_index: int | None = field(repr=False)
     _summaries: tuple[jax.Array, ...] = field(repr=False)
 
     def __init__(
@@ -510,6 +540,14 @@ class CompiledFunction:
         call = _compiled_call(
             exported, export_batch, autodiff, optimize_forward, len(summaries)
         )
+        nan_index = check_index = None
+        if status := exported.get("runtime_status"):
+            codes = set(status.get("codes", range(1, 10)))
+            if checks == "nan" and PARAMETER_OUTSIDE_SET in codes:
+                nan_index = status["index"]
+                codes.remove(PARAMETER_OUTSIDE_SET)
+            if codes:
+                check_index = status["index"]
 
         object.__setattr__(self, "stablehlo", source)
         object.__setattr__(
@@ -518,11 +556,11 @@ class CompiledFunction:
             None if preparation is None else preparation["stablehlo"],
         )
         object.__setattr__(self, "schema", schema)
-        object.__setattr__(self, "_call", call)
+        object.__setattr__(self, "_call", partial(call, nan_index))
         object.__setattr__(self, "_input_count", len(inputs))
         object.__setattr__(self, "_requires_x64", requires_x64)
         object.__setattr__(self, "_gradient", gradient)
-        object.__setattr__(self, "_checks", checks)
+        object.__setattr__(self, "_check_index", check_index)
         object.__setattr__(self, "_summaries", summaries)
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
@@ -578,22 +616,8 @@ class CompiledFunction:
         for item in self.schema["inputs"]:
             _pack(item["value"], values[item["name"]], leaves, item["name"])
         result = self._call(*leaves, *self._summaries)
-        if status := self.schema.get("runtime_status"):
-            index = int(status["index"])
-            error = _status_for_check(result[index])
-            codes = set(status.get("codes", range(1, 10)))
-            if self._checks == "nan" and PARAMETER_OUTSIDE_SET in codes:
-                # A parameter outside its value set makes the call's results NaN,
-                # which an MCMC sampler rejects as a proposal.
-                invalid = result[index] == PARAMETER_OUTSIDE_SET
-                result = tuple(
-                    leaf if i == index else _nan_where(invalid, leaf)
-                    for i, leaf in enumerate(result)
-                )
-                error = jnp.where(error == PARAMETER_OUTSIDE_SET, 0, error)
-                codes.discard(PARAMETER_OUTSIDE_SET)
-            if codes:
-                _check_status(error)
+        if self._check_index is not None:
+            _check_status(_status_for_check(result[self._check_index]))
         return _unpack(self.schema["output"], result)
 
     def stats(self) -> Mapping[str, int]:

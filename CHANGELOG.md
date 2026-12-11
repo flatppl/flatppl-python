@@ -7,9 +7,9 @@ tagged release.
 
 ### Added
 
-- Compiled queries prepare eligible fixed-data likelihood summaries once and
-  reuse them for scores, gradients and batches. `prepare_fixed_data=False`
-  keeps reductions in the score.
+- Compiled queries prepare eligible fixed-data likelihood summaries and
+  explicit fixed QR projections once. Scores, gradients and batches reuse
+  the results. `prepare_fixed_data=False` keeps these operations in the score.
 
 - Complex scalars and arrays can serve as query arguments, results, and fixed
   values. Supported complex queries use real component derivatives through JAX.

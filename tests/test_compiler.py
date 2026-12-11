@@ -394,7 +394,7 @@ def test_scan_table_input_and_explicit_boundary() -> None:
 
 def test_scan_extent_keeps_one_step_body() -> None:
     operation_counts = []
-    for size in (2, 257):
+    for size in (2, 129, 257):
         function = flatppl(f"""
             alpha = elementof(reals)
             xs = external(cartpow(reals, {size}))
@@ -414,7 +414,12 @@ def test_scan_extent_keeps_one_step_body() -> None:
         values = np.asarray(xs, dtype=np.float64)
         expected = (values @ weights, values @ derivatives)
         np.testing.assert_allclose(actual, expected, rtol=1e-5, atol=1e-5)
-        operation_counts.append(function.stablehlo.count("stablehlo."))
+        # Short scans can unroll. Compare the loop body at two long extents.
+        if size > 2:
+            hlo = function.stablehlo
+            assert hlo.count("stablehlo.while") == 1
+            assert hlo.count("stablehlo.multiply") == 1
+            operation_counts.append(hlo.count("stablehlo."))
     assert operation_counts[0] == operation_counts[1]
 
 

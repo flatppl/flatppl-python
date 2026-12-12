@@ -124,9 +124,21 @@ jobs:
           mkdir "$RUNNER_TEMP/site"
           cp -R docs examples CHANGELOG.md "$RUNNER_TEMP/site/"
 
+      - name: Fetch the shared FlatPPL colours
+        run: |
+          archive="$RUNNER_TEMP/flatppl-theme-v0.1.14.tar.gz"
+          curl --fail --silent --show-error --location --retry 3 \
+            'https://github.com/flatppl/flatppl-theme/releases/download/v0.1.14/flatppl-theme-v0.1.14.tar.gz' \
+            --output "$archive"
+          echo "937dba58410fd7b390986fbb9827033d0b20a9a11d5a24409c0a70e9133c7fac  $archive" | sha256sum --check
+          mkdir -p "$RUNNER_TEMP/flatppl-theme"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/flatppl-theme" ./tokens.css ./LICENSES/MIT.txt
+          cp "$RUNNER_TEMP/flatppl-theme/LICENSES/MIT.txt" "$RUNNER_TEMP/site/docs/_static/flatppl-theme-LICENSE.txt"
+
       - name: Build the documentation and run the example gallery
         shell: bash
         env:
+          FLATPPL_THEME_DIR: ${{ runner.temp }}/flatppl-theme
           FLATPPL_EXAMPLES_DIR: ${{ github.workspace }}/flatppl-examples/examples
         run: |
           cd "$RUNNER_TEMP/site"

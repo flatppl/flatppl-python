@@ -97,6 +97,12 @@ tagged release.
 
 ### Changed
 
+- FlatPPL calls now require the diagonal offset, triangular solve flags,
+  singular value tolerances, extrapolation mode and spline order where
+  applicable. Use `diag(A, 0)` for the main diagonal and
+  `solve_triangular(A, b, true, false)` for a lower triangular solve using the
+  diagonal stored in `A`.
+
 - CPU queries use native convolution for bounded real windows and reuse fixed
   observed counts in float64 negative binomial scores.
 

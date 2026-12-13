@@ -15,7 +15,7 @@ from flatppl import flatppl
     [
         (
             "splines",
-            "m.interp_cubic(x, [0., 1., 2.], [0., 1., 0.])",
+            'm.interp_cubic(x, [0., 1., 2.], [0., 1., 0.], "constant")',
             0.5,
             0.6875,
             1.125,

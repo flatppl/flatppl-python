@@ -51,6 +51,76 @@ unconstrained coordinate is `log(s)`. The query behind the density is ordinary
 FlatPPL: `point = elementof(cartprod(theta = reals, s = nonnegreals))` and
 `logdensityof(posterior, point)`.
 
+## Exchange fits with Playground and Desktop
+
+Use `flatppl.runs.Fit.from_module` to capture a model with its imports and
+data. Supply draws on the model's support. If a sampler works in free
+coordinates, use `density.constrain` on each point first. Keep the draw
+axis first and use one row per joint draw. For several chains, flatten the
+chain and draw axes together and supply one chain identifier per row.
+
+The following example uses three points to illustrate the file layout.
+
+```python
+from flatppl.runs import Analysis, Fit, load
+
+draws = {"theta": [0.2, 0.6, 0.5], "s": [0.9, 0.8, 1.1]}
+fit = Fit.from_module(model, "posterior", draws, label="Python fit")
+Analysis([fit]).save("example.flatpplrun.zip")
+```
+
+Pass `method`, `settings`, `seed` and `diagnostics` to record sampler details.
+Specify `role="prior"` or `role="posterior"` to check the target on opening.
+The default `"auto"` uses the model binding. A fit without draws represents
+a pending model. A comparison can hold both pending and completed fits.
+Use `log_weights` for weighted draws. A value of `-inf` assigns zero mass.
+The optional `chain` and `draw` arrays hold integer identifiers.
+For interleaved chains, use matching `chainId` values in `diagnostics["chainStats"]`.
+Each `M<id>/draws.arrow` holds an Arrow IPC stream. Read the member bytes
+with `pyarrow.ipc.open_stream` or `Arrow.Table` in Julia.
+The writer stores each row of `diagnostics["samplingStats"]` with its draw.
+It records missing or non-finite summary diagnostics as JSON `null`.
+Large integer seeds use decimal text in JSON. Integer draws must lie within
+±(2⁵³ − 1) for lossless exchange.
+
+Use `include_draws=False` when saving to omit results. The ZIP still contains
+the model inputs and any files supplied in `Fit.files`. Check them before sharing.
+Opening a setup waits for an explicit sampling request.
+
+Use `provenance` to describe how you obtained the draws. For example, a project
+with separate initialization and sampling seeds can record both.
+
+```python
+fit.provenance.update(
+    inference={"name": "blackjax", "algorithm": "NUTS", "version": "1.7.1"},
+    seeds={"initialization": 1, "sampling": 2},
+    entrypoint="analysis/fit.py",
+    lockfile="uv.lock",
+)
+```
+
+`Fit.from_module` records the FlatPPL engine version when available.
+You can also give the repository URL and revision as `repository` and `revision`.
+The viewer treats these references as text. Keep the script and environment in
+the project. The saved results remain available even when a fresh fit differs.
+
+Choose **Analysis → Open analysis…** in Playground or Desktop. Use **Inspect**
+to examine a point. Choose **Add to compare** and open **Compare**.
+Duplicate the branch, choose a sampler and sample the copy.
+Choose **Analysis → Download comparison with draws**.
+
+```python
+comparison = load("comparison.flatpplrun.zip")
+original, new = comparison.models
+for result in comparison.models:
+    print(result.label, result.method, result.draws["theta"].shape)
+```
+
+`load` reads the archive without evaluating its sources. Call `result.module()`
+to load one saved model in a new context. Use `result.draws` and
+`result.weights` with Inspect. The weights sum to one for weighted draws.
+Equally weighted fits without a weight column return `None`.
+
 ## Inspect one quantity
 
 Use the original draw columns and their linear weights. The anchor is the

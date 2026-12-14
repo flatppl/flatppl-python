@@ -51,6 +51,57 @@ unconstrained coordinate is `log(s)`. The query behind the density is ordinary
 FlatPPL: `point = elementof(cartprod(theta = reals, s = nonnegreals))` and
 `logdensityof(posterior, point)`.
 
+## Inspect one quantity
+
+Use the original draw columns and their linear weights. The anchor is the
+joint draw nearest the weighted median of the selected quantity. With no
+draws, supply `point` or let Inspect try 48 seeded draws from the named
+proper prior. Inspect never starts a fit.
+
+```{testcode}
+from flatppl.inspection import Inspector
+
+inspector = Inspector(model, "posterior")
+scan = inspector.scan(
+    "theta",
+    draws={"theta": [-0.5, 0.0, 0.25], "s": [0.8, 1.1, 0.9]},
+    weights=[0.1, 0.6, 0.3],
+    grid=[-0.5, 0.0, 0.5],
+)
+assert scan.index == 1
+assert scan.total.delta[1] == 0
+assert scan.ranked()[0].part == "likelihood"
+```
+
+`scan.x` gives the displayed coordinates. The `delta`, `slope` and
+`curvature` arrays use those coordinates. Derivatives use local quadratic
+interpolation. `scan.grid` keeps the input values. This scan holds other
+inputs fixed. Its peak need not match the marginal posterior mode.
+
+Use `vary="rate"` for a generated quantity such as `lifetime = 1 / rate`.
+A monotone grid with a finite local Jacobian uses transformed density.
+The change of variables appears under the prior. Pass `transform=False`
+to keep the original density. A fold keeps the input on the horizontal axis.
+Select vector components with one-based names such as `p[2]`. On a simplex,
+other components retain their ratios unless `adjust` names a balancing component.
+
+The Playground, Desktop and Python accept the same optional analysis file.
+Pass its path as `analysis=Path("model.analysis.json")` or supply a mapping.
+Use the binding names in `scan.terms` and one-based row numbers.
+
+```json
+{
+  "labels": {"y": "Response"},
+  "groups": {
+    "Near": [{"binding": "y", "rows": [1, 2]}],
+    "Morning": [{"binding": "y", "rows": [2, 4]}]
+  }
+}
+```
+
+`scan.ranked("Near")` filters the likelihood terms. Filters may overlap.
+An inseparable score such as a correlated observation has `row=None`.
+
 ## From a likelihood
 
 Pass a likelihood binding to take its log density over its inputs. The position

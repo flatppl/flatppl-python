@@ -567,3 +567,23 @@ def test_empty_selection_in_scan_preserves_values_and_batched_gradients() -> Non
     values, gradients = jax.jit(jax.vmap(jax.value_and_grad(function)))(points)
     np.testing.assert_allclose(values, 2 * points**2 + 4, atol=1e-6)
     np.testing.assert_allclose(gradients, 4 * points, atol=1e-6)
+
+
+def test_mapped_tile_and_scatter_keep_cells_separate() -> None:
+    model = flatppl("""
+        v = elementof(cartpow(reals, 3))
+        indices = elementof(cartpow(integers, 3))
+        inputs = (v, indices)
+        tiles = broadcast(x -> tile([x, x + 1.0], 3), v)
+        counts = broadcast(i -> scatter(1.0, 3, i), indices)
+        sums = broadcast(x -> scatter([x, x + 1.0], 3, [2, 2]), v)
+        outputs = (tiles, counts, sums)
+    """)
+    values = np.array([1.0, -2.0, 4.0], dtype=np.float32)
+    indices = np.array([3, 1, 3], dtype=np.int32)
+    tiles, counts, sums = model.compile(autodiff=False)(values, indices)
+    np.testing.assert_array_equal(
+        tiles, np.tile(np.stack([values, values + 1], axis=1), (1, 3))
+    )
+    np.testing.assert_array_equal(counts, np.eye(3)[indices - 1])
+    np.testing.assert_array_equal(sums, (2 * values[:, None] + 1) * np.array([0, 1, 0]))

@@ -114,3 +114,27 @@ post=bayesupdate(L,P)
     np.testing.assert_allclose(profile.delta, [-1.75, 0.0, 0.25], atol=1e-6)
     assert profile.points[2] is not None
     np.testing.assert_allclose(profile.points[2]["z"], 0.5, atol=1e-6)
+
+
+def test_estimate_reuses_the_original_weights_and_checks_support():
+    original = Inspector(flatppl(SOURCE), "post")
+    shift = Inspector(
+        flatppl(SOURCE.replace("Normal(0.0, 2.0)", "Normal(1.0, 2.0)")), "post"
+    )
+    values = np.array([-2.0, 0.0, 1.0, 4.0])
+    weights = np.array([0.0, 1.0, 1.0, 2.0])
+    fit = original.reweight(shift, {"theta": values}, weights=weights)
+    expected = weights * np.exp(values / 4)
+    expected /= expected.sum()
+    np.testing.assert_allclose(fit.weights, expected)
+    assert fit.ess == pytest.approx(1 / np.dot(expected, expected))
+    assert fit.original_ess == pytest.approx(16 / 6)
+    assert fit.overlap == pytest.approx(np.minimum(expected, weights / 4).sum())
+    assert fit.warning and fit.max_weight == pytest.approx(expected[-1])
+    same = original.reweight(original, {"theta": np.arange(100)})
+    assert same.ess == pytest.approx(100) and same.warning is None
+    changed = Inspector(
+        flatppl(SOURCE.replace("Normal(0.0, 2.0)", "Exponential(1.0)")), "post"
+    )
+    with pytest.raises(ValueError, match="domains changed"):
+        original.reweight(changed, {"theta": values})

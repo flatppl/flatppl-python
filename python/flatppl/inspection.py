@@ -93,6 +93,18 @@ class Profile:
     failures: tuple[str | None, ...]
 
 
+@dataclass(frozen=True)
+class Reweighting:
+    """An importance estimate over the original posterior draws."""
+
+    weights: Array
+    original_ess: float
+    ess: float
+    max_weight: float
+    overlap: float
+    warning: str | None
+
+
 def _component(key: str) -> tuple[str, tuple[int, ...]]:
     match = re.fullmatch(r"([^\[]+)(?:\[(\d+(?:,\s*\d+)*)\])?", key)
     if not match:
@@ -283,6 +295,56 @@ class Inspector:
         with jax.enable_x64():
             draw = query.compile(dtype="float64", autodiff=False)
             return [draw(seed + i)[0] for i in range(48)]
+
+    def reweight(
+        self,
+        alternative: Inspector,
+        draws: Point,
+        *,
+        weights: npt.ArrayLike | None = None,
+    ) -> Reweighting:
+        """Estimate a change with retained draws from this posterior.
+
+        Use only when the old posterior covers the new one. The reported ESS
+        describes weight concentration only, without an autocorrelation correction.
+        Neither the declared domain nor the empirical overlap proves coverage.
+        """
+        if self.domains != alternative.domains:
+            raise ValueError("the parameter domains changed, use a fresh fit")
+        cols = {k: np.asarray(draws[k]) for k in self.domains}
+        n = len(next(iter(cols.values())))
+        if n < 2 or any(len(c) != n for c in cols.values()):
+            raise ValueError("supply matching columns of at least two posterior draws")
+        old = _weights(n, weights)
+        if old is None:
+            old = np.full(n, 1.0 / n)
+        logw = np.full(n, -np.inf)
+        for i in np.flatnonzero(old > 0):
+            p = {k: col[i] for k, col in cols.items()}
+            a = float(self.evaluate(p)["total"])
+            b = float(alternative.evaluate(p)["total"])
+            if not np.isfinite(a) or not (np.isfinite(b) or b == -np.inf):
+                raise ValueError(f"invalid score at draw {i}, use a fresh fit")
+            logw[i] = np.log(old[i]) + (b - a)
+        if not np.isfinite(np.max(logw)):
+            raise ValueError("no finite overlap, use a fresh fit")
+        w = np.exp(logw - np.max(logw))
+        w /= w.sum()
+        before = float(1 / np.dot(old, old))
+        ess = float(1 / np.dot(w, w))
+        largest = float(np.max(w))
+        overlap = float(np.minimum(w, old).sum())
+        weak = ess < before / 2 or overlap < 0.5 or largest > 0.1
+        return Reweighting(
+            w,
+            before,
+            ess,
+            largest,
+            overlap,
+            "Concentrated weights or low overlap. Prefer a fresh fit."
+            if weak
+            else None,
+        )
 
     def profile(
         self,

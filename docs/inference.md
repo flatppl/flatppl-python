@@ -115,6 +115,26 @@ change at the anchor means the other parameters can improve the fit.
 Inspect `points`, `iterations` and `failures` for each local optimum.
 A failed fit leaves a gap. A local maximum need not be the global one.
 
+### Estimate the effect of a change
+
+Prefer a fresh fit of the edited model. If the original posterior covers
+the alternative, use the retained draws for an initial estimate.
+
+```python
+import numpy as np
+
+alternative = Inspector(edited_model, "posterior")
+estimate = inspector.reweight(alternative, draws, weights=weights)
+print(estimate.ess, estimate.max_weight, estimate.overlap, estimate.warning)
+mean = np.average(draws["theta"], weights=estimate.weights)
+```
+
+Pass linear weights. The estimate multiplies each weight by the ratio of
+the new score to the old one in density units. The weight ESS ignores
+chain autocorrelation. Overlap sums the smaller of the two normalised
+weights at each draw. These diagnostics cannot detect missing modes or
+new support outside the retained draws. Refit if coverage is uncertain.
+
 ## From a likelihood
 
 Pass a likelihood binding to take its log density over its inputs. The position

@@ -56,7 +56,7 @@ FlatPPL: `point = elementof(cartprod(theta = reals, s = nonnegreals))` and
 Use the original draw columns and their linear weights. The anchor is the
 joint draw nearest the weighted median of the selected quantity. With no
 draws, supply `point` or let Inspect try 48 seeded draws from the named
-proper prior. Inspect never starts a fit.
+proper prior. A scan never starts a fit.
 
 ```{testcode}
 from flatppl.inspection import Inspector
@@ -101,6 +101,19 @@ Use the binding names in `scan.terms` and one-based row numbers.
 
 `scan.ranked("Near")` filters the likelihood terms. Filters may overlap.
 An inseparable score such as a correlated observation has `row=None`.
+
+### Profile the other parameters
+
+Call `inspector.profile(scan)` to maximise the total score at each
+coordinate. Use `objective="likelihood"` for the likelihood alone.
+The other parameters must be continuous. For a generated coordinate
+the fit holds its displayed value fixed, including when several inputs
+determine it. On a folded path, the horizontal axis stays on the input.
+
+The returned `delta` uses the same zero as the fixed scan. A positive
+change at the anchor means the other parameters can improve the fit.
+Inspect `points`, `iterations` and `failures` for each local optimum.
+A failed fit leaves a gap. A local maximum need not be the global one.
 
 ## From a likelihood
 

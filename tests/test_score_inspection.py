@@ -81,3 +81,36 @@ post = bayesupdate(L, P)
     assert a.ranked()[0].row is None
     with pytest.raises(ValueError, match="increasing"):
         inspector.scan("theta", point={"theta": 0.0}, grid=[1, 0])
+
+
+def test_profiles_follow_the_same_zero_and_report_failed_optima():
+    inspector = Inspector(
+        flatppl("""x ~ Normal(0.0,1.0)
+z ~ Normal(0.0,1.0)
+mu=x+z
+y ~ Normal(mu,1.0)
+K=kernelof(y,x,z)
+obs=1.0
+L=likelihoodof(K,obs)
+P=lawof((x=x,z=z))
+post=bayesupdate(L,P)
+"""),
+        "post",
+    )
+    point = {"x": 0.0, "z": 0.0}
+    scan = inspector.scan("x", point=point, grid=[-1, 0, 1])
+    fit = inspector.profile(scan)
+    assert not any(fit.failures)
+    np.testing.assert_allclose(fit.delta, [-1.0, 0.25, 0.0], atol=1e-8)
+    np.testing.assert_allclose(
+        [p["z"] for p in fit.points if p is not None], [1, 0.5, 0], atol=1e-6
+    )
+    mle = inspector.profile(scan, objective="likelihood")
+    np.testing.assert_allclose(mle.delta, 0.5, atol=1e-8)
+    limited = inspector.profile(scan, max_iterations=1, objective="likelihood")
+    assert limited.failures[0] and np.isnan(limited.delta[0])
+    generated = inspector.scan("mu", vary="x", point=point, grid=[-1, 0, 1])
+    profile = inspector.profile(generated)
+    np.testing.assert_allclose(profile.delta, [-1.75, 0.0, 0.25], atol=1e-6)
+    assert profile.points[2] is not None
+    np.testing.assert_allclose(profile.points[2]["z"], 0.5, atol=1e-6)

@@ -82,6 +82,17 @@ class Scan:
         )
 
 
+@dataclass(frozen=True)
+class Profile:
+    """Conditional optima, with a gap and reason for each failed fit."""
+
+    objective: str
+    delta: Array
+    points: tuple[Point | None, ...]
+    iterations: npt.NDArray[np.int_]
+    failures: tuple[str | None, ...]
+
+
 def _component(key: str) -> tuple[str, tuple[int, ...]]:
     match = re.fullmatch(r"([^\[]+)(?:\[(\d+(?:,\s*\d+)*)\])?", key)
     if not match:
@@ -272,6 +283,158 @@ class Inspector:
         with jax.enable_x64():
             draw = query.compile(dtype="float64", autodiff=False)
             return [draw(seed + i)[0] for i in range(48)]
+
+    def profile(
+        self,
+        scan: Scan,
+        *,
+        objective: str = "total",
+        max_iterations: int = 150,
+    ) -> Profile:
+        """Fit nuisance parameters at each scan coordinate, only on request.
+
+        Use the fixed scan's zero, including any change of variables. A
+        generated coordinate stays fixed even if it has several inputs.
+        The local optimizer does not establish a global maximum.
+        """
+        from scipy.optimize import minimize
+
+        if objective not in ("total", "likelihood") or max_iterations < 1:
+            raise ValueError(
+                "choose total or likelihood and a positive iteration limit"
+            )
+        fixed = scan.likelihood if objective == "likelihood" else scan.total
+        if fixed is None:
+            raise ValueError("no separate likelihood is available")
+        field, ix = _component(scan.vary)
+        path, _, _, _, discrete = _path(
+            self.domains[field], scan.anchor, scan.vary, scan.adjust
+        )
+        project = self._project(scan.quantity)
+        generated = scan.generated is not None and np.array_equal(
+            scan.x, scan.generated
+        )
+        if discrete and generated:
+            raise ValueError("select the discrete input to profile it")
+        bounds: list[tuple[float, float]] = []
+        shapes: dict[str, tuple[int, ...]] = {}
+        sums: list[tuple[slice, float]] = []
+        order: list[slice] = []
+        for key, domain in self.domains.items():
+            shape = np.shape(scan.anchor[key])
+            shapes[key] = shape
+            while domain["set"] == "cartpow":
+                domain = domain["of"]
+            kind = domain["set"]
+            limits = _limits(domain)
+            offset = len(bounds)
+            if kind in {"stdsimplex", "zerosum", "ordered"}:
+                limits = (0.0, 1.0) if kind == "stdsimplex" else (-math.inf, math.inf)
+                n = domain["n"]
+                for i in range(offset, offset + math.prod(shape), n):
+                    if kind == "ordered":
+                        order.append(slice(i, i + n))
+                    else:
+                        sums.append((slice(i, i + n), float(kind == "stdsimplex")))
+            if limits is None:
+                if key != field or not discrete or shape:
+                    raise ValueError("profile requires continuous nuisance parameters")
+                limits = (-math.inf, math.inf)
+            bounds.extend([limits] * math.prod(shape))
+        if len(bounds) <= len(sums) + 1:
+            raise ValueError("no other free parameters can adjust")
+
+        def unpack(q: Array) -> Point:
+            pos = 0
+            point: dict[str, Any] = {}
+            for k, shape in shapes.items():
+                end = pos + math.prod(shape)
+                point[k] = q[pos:end].reshape(shape)
+                pos = end
+            if discrete:
+                point[field] = np.asarray(
+                    point[field], dtype=np.asarray(scan.anchor[field]).dtype
+                )
+            return point
+
+        def value(q: Array) -> float:
+            point = unpack(q)
+            score = float(self.evaluate(point)[objective])
+            if scan.transformed and objective == "total":
+                at, u, lo, hi, _ = _path(
+                    self.domains[field], point, scan.vary, scan.adjust
+                )
+                h = float(np.cbrt(np.finfo(float).eps) * max(abs(u), np.ptp(scan.grid)))
+                a, b = max(lo, u - h), min(hi, u + h)
+                score -= math.log(abs((project(at(b)) - project(at(a))) / (b - a)))
+            return -score
+
+        def fit(i: int) -> tuple[Point, float, int]:
+            start = path(float(scan.grid[i]))
+            initial = np.concatenate(
+                [np.asarray(start[k], dtype=float).ravel() for k in shapes]
+            )
+
+            def equality(q: Array) -> Array:
+                point = unpack(q)
+                residual = (
+                    project(point) - scan.x[i]
+                    if generated
+                    else _scalar(point[field], ix) - scan.grid[i]
+                )
+                return np.array([residual, *(q[s].sum() - v for s, v in sums)])
+
+            constraints: list[dict[str, Any]] = [{"type": "eq", "fun": equality}]
+            if order:
+                constraints.append(
+                    {
+                        "type": "ineq",
+                        "fun": lambda q: np.concatenate([np.diff(q[s]) for s in order]),
+                    }
+                )
+            if discrete:
+                # The discrete input is a scalar. Fix it as a box constraint.
+                offset = sum(
+                    math.prod(shapes[k])
+                    for k in list(shapes)[: list(shapes).index(field)]
+                )
+                bounds[offset] = (float(scan.grid[i]), float(scan.grid[i]))
+                constraints[0]["fun"] = lambda q: equality(q)[1:]
+                if not sums:
+                    constraints.pop(0)
+            result = minimize(
+                value,
+                initial,
+                method="SLSQP",
+                bounds=bounds,
+                constraints=constraints,
+                options={"maxiter": max_iterations, "ftol": 1e-10},
+            )
+            if not result.success:
+                raise ValueError(str(result.message))
+            if np.max(np.abs(equality(result.x))) > 1e-6 or any(
+                np.any(np.diff(result.x[s]) <= 0) for s in order
+            ):
+                raise ValueError("constraint not satisfied")
+            gain = value(initial) - result.fun
+            if not np.isfinite(gain) or gain < -1e-7:
+                raise ValueError("no finite improvement")
+            return unpack(result.x), max(0.0, gain), result.nit
+
+        delta = np.full_like(scan.x, np.nan)
+        failures: list[str | None] = [None] * len(delta)
+        points: list[Point | None] = [None] * len(delta)
+        iterations = np.zeros(len(delta), dtype=int)
+        with jax.enable_x64():
+            for i, y in enumerate(fixed.delta):
+                try:
+                    if not np.isfinite(y):
+                        raise ValueError("invalid fixed score")
+                    points[i], gain, iterations[i] = fit(i)
+                    delta[i] = y + gain
+                except (ArithmeticError, ValueError, RuntimeError) as error:
+                    failures[i] = str(error)
+        return Profile(objective, delta, tuple(points), iterations, tuple(failures))
 
     def scan(
         self,

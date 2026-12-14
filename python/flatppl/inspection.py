@@ -63,6 +63,7 @@ class Scan:
     likelihood: Trace | None
     terms: tuple[Term, ...]
     adjust: str | None
+    fixed: tuple[str, ...] = ()
 
     def ranked(self, group: str | None = None) -> list[Term]:
         """Rank exact likelihood terms by peak absolute change without pooling groups."""
@@ -122,7 +123,13 @@ def _scalar(value: Any, index: tuple[int, ...]) -> float:
     return float(x)
 
 
-def _path(domain: Mapping[str, Any], anchor: Point, vary: str, adjust: str | None):
+def _path(
+    domain: Mapping[str, Any],
+    anchor: Point,
+    vary: str,
+    adjust: str | None,
+    fixed: tuple[str, ...] = (),
+):
     field, indices = _component(vary)
     data = np.asarray(anchor[field], dtype=float)
     u = _scalar(data, indices)
@@ -132,6 +139,7 @@ def _path(domain: Mapping[str, Any], anchor: Point, vary: str, adjust: str | Non
     discrete = kind in {"integers", "nonnegintegers", "posintegers", "booleans"}
     lo, hi = _limits(domain) or (-math.inf, math.inf)
     other = None
+    peers: list[int] = []
     if kind in {"stdsimplex", "zerosum", "ordered"}:
         i = indices[-1]
         row = data[indices[:-1]]
@@ -141,16 +149,32 @@ def _path(domain: Mapping[str, Any], anchor: Point, vary: str, adjust: str | Non
             if i + 1 < len(row):
                 hi = float(row[i + 1])
         else:
+            held = {_component(key) for key in fixed}
+            peers = [
+                j
+                for j in range(len(row))
+                if j != i and (field, (*indices[:-1], j)) not in held
+            ]
+            if not peers:
+                raise ValueError("leave another component free to preserve the sum")
             if adjust:
                 key, ix = _component(adjust)
-                if key != field or not ix or ix[:-1] != indices[:-1] or ix == indices:
+                if (
+                    key != field
+                    or not ix
+                    or ix[:-1] != indices[:-1]
+                    or ix[-1] not in peers
+                ):
                     raise ValueError("adjust a different component of the same vector")
                 other = ix[-1]
             elif kind == "zerosum":
-                other = len(row) - 1 if i != len(row) - 1 else len(row) - 2
+                other = peers[-1]
             if kind == "stdsimplex":
-                lo, hi = 0.0, 1.0 if other is None else float(row[other] + u)
-                if u == 1 and other is None:
+                lo, hi = (
+                    0.0,
+                    u + float(row[peers].sum() if other is None else row[other]),
+                )
+                if u == hi and other is None:
                     raise ValueError("choose a component to adjust at this vertex")
     if kind in {"nonnegintegers", "booleans"}:
         lo = 0.0
@@ -164,7 +188,7 @@ def _path(domain: Mapping[str, Any], anchor: Point, vary: str, adjust: str | Non
         if other is not None:
             z[(*indices[:-1], other)] += u - v
         elif kind == "stdsimplex":
-            z[indices[:-1]] *= (1 - v) / (1 - u)
+            z[indices[:-1]][peers] *= (hi - v) / (hi - u)
         z[indices] = v
         if discrete:
             z = z.astype(bool if kind == "booleans" else int)
@@ -283,7 +307,9 @@ class Inspector:
 
         return run
 
-    def _prior(self, seed: int) -> list[Point]:
+    def _prior(self, seed: int, count: int) -> list[Point]:
+        if isinstance(count, bool) or count < 1:
+            raise ValueError("prior_draws must be a positive integer")
         if not self.prior_name:
             raise ValueError("supply draws, an explicit point or a proper named prior")
         prior = self.model.bindings[self.prior_name]
@@ -295,7 +321,7 @@ class Inspector:
         )
         with jax.enable_x64():
             draw = query.compile(dtype="float64", autodiff=False)
-            return [draw(seed + i)[0] for i in range(48)]
+            return [draw(seed + i)[0] for i in range(count)]
 
     def reweight(
         self,
@@ -371,7 +397,7 @@ class Inspector:
             raise ValueError("no separate likelihood is available")
         field, ix = _component(scan.vary)
         path, _, _, _, discrete = _path(
-            self.domains[field], scan.anchor, scan.vary, scan.adjust
+            self.domains[field], scan.anchor, scan.vary, scan.adjust, scan.fixed
         )
         project = self._project(scan.quantity)
         generated = scan.generated is not None and np.array_equal(
@@ -383,6 +409,8 @@ class Inspector:
         shapes: dict[str, tuple[int, ...]] = {}
         sums: list[tuple[slice, float]] = []
         order: list[slice] = []
+        held = [_component(name) for name in scan.fixed]
+        discrete_fields: set[str] = set()
         for key, domain in self.domains.items():
             shape = np.shape(scan.anchor[key])
             shapes[key] = shape
@@ -400,11 +428,21 @@ class Inspector:
                     else:
                         sums.append((slice(i, i + n), float(kind == "stdsimplex")))
             if limits is None:
-                if key != field or not discrete or shape:
+                locked = sum(name == key for name, _ in held)
+                if locked != math.prod(shape) and (
+                    key != field or not discrete or shape
+                ):
                     raise ValueError("profile requires continuous nuisance parameters")
+                discrete_fields.add(key)
                 limits = (-math.inf, math.inf)
             bounds.extend([limits] * math.prod(shape))
-        if len(bounds) <= len(sums) + 1:
+            for name, component in held:
+                if key == name:
+                    position = offset + int(np.ravel_multi_index(component, shape))
+                    x = _scalar(scan.anchor[name], component)
+                    bounds[position] = (x, x)
+        sums = [(s, total) for s, total in sums if any(lo < hi for lo, hi in bounds[s])]
+        if sum(lo < hi for lo, hi in bounds) <= len(sums) + 1:
             raise ValueError("no other free parameters can adjust")
 
         def unpack(q: Array) -> Point:
@@ -414,9 +452,9 @@ class Inspector:
                 end = pos + math.prod(shape)
                 point[k] = q[pos:end].reshape(shape)
                 pos = end
-            if discrete:
-                point[field] = np.asarray(
-                    point[field], dtype=np.asarray(scan.anchor[field]).dtype
+            for key in discrete_fields:
+                point[key] = np.asarray(
+                    point[key], dtype=np.asarray(scan.anchor[key]).dtype
                 )
             return point
 
@@ -425,7 +463,7 @@ class Inspector:
             score = float(self.evaluate(point)[objective])
             if scan.transformed and objective == "total":
                 at, u, lo, hi, _ = _path(
-                    self.domains[field], point, scan.vary, scan.adjust
+                    self.domains[field], point, scan.vary, scan.adjust, scan.fixed
                 )
                 h = float(np.cbrt(np.finfo(float).eps) * max(abs(u), np.ptp(scan.grid)))
                 a, b = max(lo, u - h), min(hi, u + h)
@@ -506,6 +544,7 @@ class Inspector:
         draws: Point | None = None,
         weights: npt.ArrayLike | None = None,
         point: Point | None = None,
+        fixed: Mapping[str, float] | None = None,
         index: int | None = None,
         vary: str | None = None,
         adjust: str | None = None,
@@ -513,6 +552,7 @@ class Inspector:
         quantiles: tuple[float, float] = (0.05, 0.95),
         grid: npt.ArrayLike | None = None,
         count: int = 25,
+        prior_draws: int = 48,
         seed: int = 41,
         transform: bool = True,
     ) -> Scan:
@@ -521,6 +561,9 @@ class Inspector:
         Use a zero-based draw index and one-based component names. Bounds and
         grid are in the input's units. For a generated quantity choose the
         upstream input with `vary`. Other inputs stay at their anchor values.
+        Use `fixed` for scalar values to keep constant even during a profile.
+        Without draws or a point, `prior_draws` sets the seeded prior sample
+        size. `count` sets the scan resolution independently.
         """
         project = self._project(quantity)
         if vary is None:
@@ -547,7 +590,7 @@ class Inspector:
             points = [point]
             sample = "Point"
         else:
-            points = self._prior(seed)
+            points = self._prior(seed, prior_draws)
             sample = "Prior"
         w = _weights(len(points), weights)
         values = np.array([project(p) for p in points])
@@ -558,8 +601,39 @@ class Inspector:
             index = int(np.nanargmin(d))
         if not 0 <= index < len(points):
             raise IndexError("draw index out of range")
-        anchor = points[index]
-        at, u, lo, hi, discrete = _path(self.domains[field], anchor, vary, adjust)
+        anchor = dict(point if point is not None else points[index])
+        held = tuple(fixed or ())
+        for name, value in (fixed or {}).items():
+            key, component = _component(name)
+            if (key, component) == (field, ix):
+                raise ValueError("cannot fix the varying coordinate")
+            if key not in self.domains or not math.isfinite(value):
+                raise ValueError(f"invalid fixed value for {name}")
+            domain = self.domains[key]
+            while domain["set"] == "cartpow":
+                domain = domain["of"]
+            kind = domain["set"]
+            dtype = (
+                bool
+                if kind == "booleans"
+                else int
+                if kind in {"integers", "nonnegintegers", "posintegers"}
+                else float
+            )
+            lower, upper = _limits(domain) or (-math.inf, math.inf)
+            if kind in {"nonnegintegers", "posintegers"}:
+                lower = float(kind == "posintegers")
+            if (
+                dtype(value) != value
+                or not lower <= value <= upper
+                or (kind == "posreals" and value == 0)
+            ):
+                raise ValueError(f"invalid fixed value for {name}")
+            column = np.array(anchor[key], dtype=dtype, copy=True)
+            _scalar(column, component)
+            column[component] = value
+            anchor[key] = column
+        at, u, lo, hi, discrete = _path(self.domains[field], anchor, vary, adjust, held)
         if grid is None:
             if bounds is None:
                 inputs = np.array([_scalar(p[field], ix) for p in points])
@@ -694,4 +768,5 @@ class Inspector:
             trace(delta("likelihood")) if "likelihood" in base else None,
             tuple(rows),
             adjust,
+            held,
         )

@@ -77,6 +77,12 @@ post = bayesupdate(L, P)
     b = inspector.scan("theta", seed=3)
     assert a.sample == "Prior"
     np.testing.assert_equal(a.values, b.values)
+    assert len(a.values) == 48
+    custom = inspector.scan("theta", seed=3, prior_draws=17, count=7)
+    np.testing.assert_equal(custom.values, a.values[:17])
+    assert len(custom.grid) in (7, 8)
+    with pytest.raises(ValueError, match="prior_draws"):
+        inspector.scan("theta", prior_draws=0)
     assert len(a.ranked()) == 1
     assert a.ranked()[0].row is None
     with pytest.raises(ValueError, match="increasing"):
@@ -138,3 +144,34 @@ def test_estimate_reuses_the_original_weights_and_checks_support():
     )
     with pytest.raises(ValueError, match="domains changed"):
         original.reweight(changed, {"theta": values})
+
+
+def test_fixed_posterior_quantile_survives_profiling():
+    inspector = Inspector(
+        flatppl("""alpha ~ Normal(0.0,1.0)
+beta ~ Normal(0.0,1.0)
+gamma ~ Normal(0.0,1.0)
+y ~ Normal(alpha+beta+gamma,1.0)
+K=kernelof(y,alpha,beta,gamma)
+P=lawof((alpha=alpha,beta=beta,gamma=gamma))
+post=bayesupdate(likelihoodof(K,2.0),P)
+"""),
+        "post",
+    )
+    draws = {
+        "alpha": [0.0, 1.0, 2.0],
+        "beta": [1.0, 3.0, 7.0],
+        "gamma": [-1.0, 0.0, 1.0],
+    }
+    w = [0.6, 0.25, 0.15]
+    beta = float(np.quantile(draws["beta"], 0.75, weights=w, method="inverted_cdf"))
+    scan = inspector.scan(
+        "alpha", draws=draws, weights=w, index=1, fixed={"beta": beta}, grid=[0, 1, 2]
+    )
+    fit = inspector.profile(scan)
+    assert not any(fit.failures)
+    np.testing.assert_allclose(fit.delta - scan.total.delta, [0.25, 1, 2.25], atol=1e-8)
+    np.testing.assert_allclose([p["beta"] for p in fit.points if p is not None], 3.0)
+    assert draws["beta"] == [1.0, 3.0, 7.0]
+    with pytest.raises(ValueError, match="varying"):
+        inspector.scan("alpha", draws=draws, fixed={"alpha": 1.0})

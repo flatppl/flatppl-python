@@ -242,8 +242,9 @@ class Inspector:
         self._outputs: dict[str, Callable[[Point], Any]] = {}
         query = _measure_query(model, measure)
         prepared, self.terms = native_call(
-            query.context._native.prepare_inspection, query._native
-        )  # pyright: ignore[reportPrivateUsage]
+            query.context._native.prepare_inspection,  # pyright: ignore[reportPrivateUsage]
+            query._native,  # pyright: ignore[reportPrivateUsage]
+        )
         self.query = query._derived_module(prepared)  # pyright: ignore[reportPrivateUsage]
         with jax.enable_x64():
             self._run = self.query.compile(
@@ -266,12 +267,12 @@ class Inspector:
             if not fields:
                 raise ValueError("the quantity has no fitted inputs")
             project = native_call(
-                model.context._native.inspection_projection,
-                model._native,
+                model.context._native.inspection_projection,  # pyright: ignore[reportPrivateUsage]
+                model._native,  # pyright: ignore[reportPrivateUsage]
                 key,
                 _domain(model.bindings[self.measure]),
                 fields,
-            )  # pyright: ignore[reportPrivateUsage]
+            )
             query = model._derived_module(project)  # pyright: ignore[reportPrivateUsage]
             with jax.enable_x64():
                 self._outputs[key] = query.compile(dtype="float64", autodiff=False)
@@ -446,14 +447,17 @@ class Inspector:
                 )
                 return np.array([residual, *(q[s].sum() - v for s, v in sums)])
 
-            constraints: list[dict[str, Any]] = [{"type": "eq", "fun": equality}]
+            def ordered_gaps(q: Array) -> Array:
+                return np.concatenate([np.diff(q[s]) for s in order])
+
+            def equalities(q: Array) -> Array:
+                return equality(q)[1:] if discrete else equality(q)
+
+            constraints: list[dict[str, Any]] = []
+            if not discrete or sums:
+                constraints.append({"type": "eq", "fun": equalities})
             if order:
-                constraints.append(
-                    {
-                        "type": "ineq",
-                        "fun": lambda q: np.concatenate([np.diff(q[s]) for s in order]),
-                    }
-                )
+                constraints.append({"type": "ineq", "fun": ordered_gaps})
             if discrete:
                 # The discrete input is a scalar. Fix it as a box constraint.
                 offset = sum(
@@ -461,9 +465,6 @@ class Inspector:
                     for k in list(shapes)[: list(shapes).index(field)]
                 )
                 bounds[offset] = (float(scan.grid[i]), float(scan.grid[i]))
-                constraints[0]["fun"] = lambda q: equality(q)[1:]
-                if not sums:
-                    constraints.pop(0)
             result = minimize(
                 value,
                 initial,

@@ -56,7 +56,10 @@ FlatPPL: `point = elementof(cartprod(theta = reals, s = nonnegreals))` and
 Use the original draw columns and their linear weights. The anchor is the
 joint draw nearest the weighted median of the selected quantity. With no
 draws, supply `point` or let Inspect try 48 seeded draws from the named
-proper prior. A scan never starts a fit.
+proper prior. Set `prior_draws=500, seed=7` to change this sample.
+Use `count` to choose the grid resolution independently. Selecting another
+draw changes the joint anchor, including the values held fixed and the
+zero for each curve. A scan never starts a fit.
 
 ```{testcode}
 from flatppl.inspection import Inspector
@@ -106,7 +109,21 @@ An inseparable score such as a correlated observation has `row=None`.
 
 Call `inspector.profile(scan)` to maximise the total score at each
 coordinate. Use `objective="likelihood"` for the likelihood alone.
-The other parameters must be continuous. For a generated coordinate
+Choose a reference with `point`, for example an MLE or MAP from a fit.
+Pass values in `fixed` to keep them constant during both the scan and the
+profile. Use one-based names for components, such as `beta[2]`.
+
+```python
+import numpy as np
+
+q75 = np.quantile(draws["beta"], 0.75, weights=weights, method="inverted_cdf")
+scan = inspector.scan("alpha", draws=draws, weights=weights, fixed={"beta": q75})
+profile = inspector.profile(scan)
+```
+
+This holds `beta` at its posterior Q0.75 and refits the remaining free
+parameters at each value of `alpha`. The free parameters must be
+continuous. For a generated coordinate
 the fit holds its displayed value fixed, including when several inputs
 determine it. On a folded path, the horizontal axis stays on the input.
 

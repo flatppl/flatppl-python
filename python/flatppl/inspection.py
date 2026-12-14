@@ -93,6 +93,18 @@ class Profile:
     failures: tuple[str | None, ...]
 
 
+@dataclass(frozen=True)
+class Reweighting:
+    """An importance estimate over the original posterior draws."""
+
+    weights: Array
+    original_ess: float
+    ess: float
+    max_weight: float
+    overlap: float
+    warning: str | None
+
+
 def _component(key: str) -> tuple[str, tuple[int, ...]]:
     match = re.fullmatch(r"([^\[]+)(?:\[(\d+(?:,\s*\d+)*)\])?", key)
     if not match:
@@ -230,8 +242,9 @@ class Inspector:
         self._outputs: dict[str, Callable[[Point], Any]] = {}
         query = _measure_query(model, measure)
         prepared, self.terms = native_call(
-            query.context._native.prepare_inspection, query._native
-        )  # pyright: ignore[reportPrivateUsage]
+            query.context._native.prepare_inspection,  # pyright: ignore[reportPrivateUsage]
+            query._native,  # pyright: ignore[reportPrivateUsage]
+        )
         self.query = query._derived_module(prepared)  # pyright: ignore[reportPrivateUsage]
         with jax.enable_x64():
             self._run = self.query.compile(
@@ -254,12 +267,12 @@ class Inspector:
             if not fields:
                 raise ValueError("the quantity has no fitted inputs")
             project = native_call(
-                model.context._native.inspection_projection,
-                model._native,
+                model.context._native.inspection_projection,  # pyright: ignore[reportPrivateUsage]
+                model._native,  # pyright: ignore[reportPrivateUsage]
                 key,
                 _domain(model.bindings[self.measure]),
                 fields,
-            )  # pyright: ignore[reportPrivateUsage]
+            )
             query = model._derived_module(project)  # pyright: ignore[reportPrivateUsage]
             with jax.enable_x64():
                 self._outputs[key] = query.compile(dtype="float64", autodiff=False)
@@ -283,6 +296,56 @@ class Inspector:
         with jax.enable_x64():
             draw = query.compile(dtype="float64", autodiff=False)
             return [draw(seed + i)[0] for i in range(48)]
+
+    def reweight(
+        self,
+        alternative: Inspector,
+        draws: Point,
+        *,
+        weights: npt.ArrayLike | None = None,
+    ) -> Reweighting:
+        """Estimate a change with retained draws from this posterior.
+
+        Use only when the old posterior covers the new one. The reported ESS
+        describes weight concentration only, without an autocorrelation correction.
+        Neither the declared domain nor the empirical overlap proves coverage.
+        """
+        if self.domains != alternative.domains:
+            raise ValueError("the parameter domains changed, use a fresh fit")
+        cols = {k: np.asarray(draws[k]) for k in self.domains}
+        n = len(next(iter(cols.values())))
+        if n < 2 or any(len(c) != n for c in cols.values()):
+            raise ValueError("supply matching columns of at least two posterior draws")
+        old = _weights(n, weights)
+        if old is None:
+            old = np.full(n, 1.0 / n)
+        logw = np.full(n, -np.inf)
+        for i in np.flatnonzero(old > 0):
+            p = {k: col[i] for k, col in cols.items()}
+            a = float(self.evaluate(p)["total"])
+            b = float(alternative.evaluate(p)["total"])
+            if not np.isfinite(a) or not (np.isfinite(b) or b == -np.inf):
+                raise ValueError(f"invalid score at draw {i}, use a fresh fit")
+            logw[i] = np.log(old[i]) + (b - a)
+        if not np.isfinite(np.max(logw)):
+            raise ValueError("no finite overlap, use a fresh fit")
+        w = np.exp(logw - np.max(logw))
+        w /= w.sum()
+        before = float(1 / np.dot(old, old))
+        ess = float(1 / np.dot(w, w))
+        largest = float(np.max(w))
+        overlap = float(np.minimum(w, old).sum())
+        weak = ess < before / 2 or overlap < 0.5 or largest > 0.1
+        return Reweighting(
+            w,
+            before,
+            ess,
+            largest,
+            overlap,
+            "Concentrated weights or low overlap. Prefer a fresh fit."
+            if weak
+            else None,
+        )
 
     def profile(
         self,
@@ -384,14 +447,17 @@ class Inspector:
                 )
                 return np.array([residual, *(q[s].sum() - v for s, v in sums)])
 
-            constraints: list[dict[str, Any]] = [{"type": "eq", "fun": equality}]
+            def ordered_gaps(q: Array) -> Array:
+                return np.concatenate([np.diff(q[s]) for s in order])
+
+            def equalities(q: Array) -> Array:
+                return equality(q)[1:] if discrete else equality(q)
+
+            constraints: list[dict[str, Any]] = []
+            if not discrete or sums:
+                constraints.append({"type": "eq", "fun": equalities})
             if order:
-                constraints.append(
-                    {
-                        "type": "ineq",
-                        "fun": lambda q: np.concatenate([np.diff(q[s]) for s in order]),
-                    }
-                )
+                constraints.append({"type": "ineq", "fun": ordered_gaps})
             if discrete:
                 # The discrete input is a scalar. Fix it as a box constraint.
                 offset = sum(
@@ -399,9 +465,6 @@ class Inspector:
                     for k in list(shapes)[: list(shapes).index(field)]
                 )
                 bounds[offset] = (float(scan.grid[i]), float(scan.grid[i]))
-                constraints[0]["fun"] = lambda q: equality(q)[1:]
-                if not sums:
-                    constraints.pop(0)
             result = minimize(
                 value,
                 initial,

@@ -7,6 +7,10 @@ tagged release.
 
 ### Added
 
+- FlatPPL queries can differentiate Bessel functions with respect to the order
+  and the regularized incomplete beta function with respect to either shape.
+  The compiler preserves real and imaginary parts through broadcasts and sums.
+
 - Compiled queries prepare eligible fixed-data likelihood summaries and
   explicit fixed QR projections once. Scores, gradients and batches reuse
   the results. `prepare_fixed_data=False` keeps these operations in the score.

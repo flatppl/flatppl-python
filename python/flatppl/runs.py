@@ -12,12 +12,13 @@ from dataclasses import dataclass, field
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Any, cast
-from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
+from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile, ZipInfo
 
 import numpy as np
 import numpy.typing as npt
 import pyarrow as pa
 
+from . import _draws
 from ._api import Context, Module
 
 type Array = npt.NDArray[Any]
@@ -110,6 +111,9 @@ class Fit:
     slot: int | None = None
     role: str = "auto"
     provenance: Object = field(default_factory=dict[str, Any])
+    _original_weights: tuple[Array, Array] | None = field(
+        default=None, repr=False, compare=False, kw_only=True
+    )
 
     @classmethod
     def from_module(
@@ -135,7 +139,15 @@ class Fit:
     @property
     def weights(self) -> Array | None:
         """Return normalised weights, or None for equally weighted draws."""
-        return None if self.log_weights is None else _normalise(self.log_weights)
+        if self.log_weights is None:
+            return None
+        # Another runtime can round exp and the sum differently. Keep its
+        # original bits until the caller edits the corresponding log weights.
+        if self._original_weights is not None:
+            original, weights = self._original_weights
+            if np.array_equal(self.log_weights, original):
+                return weights.copy()
+        return _normalise(self.log_weights)
 
     def module(self) -> Module:
         """Load the saved sources and inputs in an independent context."""
@@ -230,11 +242,11 @@ class Analysis:
                 commit=fit.commit,
             )
             if include_draws and fit.draws is not None:
-                info["result"], members[prefix + "draws.arrow"] = _encode(fit)
+                info["result"] = _encode(fit, prefix + "draws", members)
             models.append(info)
         manifest = {
             "format": "flatppl-analysis",
-            "version": 1,
+            "version": 2 if any("result" in m for m in models) else 1,
             "models": models,
             "view": {**view, "slots": slots} if slots else view,
             "sha256": {k: hashlib.sha256(v).hexdigest() for k, v in members.items()},
@@ -245,7 +257,13 @@ class Analysis:
         with ZipFile(path, "w", compression=ZIP_DEFLATED) as archive:
             archive.writestr("run.json", payload)
             for key, data in members.items():
-                archive.writestr(key, data)
+                archive.writestr(
+                    key,
+                    data,
+                    compress_type=ZIP_STORED
+                    if key.endswith(".safetensors.zst")
+                    else ZIP_DEFLATED,
+                )
 
 
 def _chain_rows(chain: Array | None, diagnostics: Object, n: int) -> list[list[int]]:
@@ -263,17 +281,17 @@ def _chain_rows(chain: Array | None, diagnostics: Object, n: int) -> list[list[i
     return list(groups.values())
 
 
-def _encode(fit: Fit) -> tuple[Object, bytes]:
+def _encode(fit: Fit, prefix: str, members: dict[str, bytes]) -> Object:
     columns: dict[str, Array] = {}
 
     def add(name: str, values: Array) -> str:
         if (
-            values.ndim != 1
-            or not values.size
+            values.ndim < 1
+            or not len(values)
             or (columns and len(values) != len(next(iter(columns.values()))))
         ):
             raise ValueError("columns must contain the same number of draws")
-        while name in columns:
+        while name in columns or name == "__metadata__":
             name = "_" + name
         columns[name] = values
         return name
@@ -306,36 +324,38 @@ def _encode(fit: Fit) -> tuple[Object, bytes]:
             )
         dims = list(x.shape[1:])
 
-        def parts(a: Array, suffix: str) -> list[str]:
-            key = (path or fit.target) + suffix
-            table = np.asarray(a, dtype=np.float64).reshape((len(a), math.prod(dims)))
-            return [
-                add(f"{key}[{i}]" if dims else key, col)
-                for i, col in enumerate(table.T, 1)
-            ]
-
+        key = path or fit.target
         if np.iscomplexobj(x):
             return {
                 "dims": dims,
-                "columns": parts(x.real, ".re"),
-                "imaginary": parts(x.imag, ".im"),
+                "tensor": add(key + ".re", np.asarray(x.real, dtype=np.float64)),
+                "imaginary": add(key + ".im", np.asarray(x.imag, dtype=np.float64)),
             }
-        return {"dims": dims, "columns": parts(x, "")}
+        return {"dims": dims, "tensor": add(key, np.asarray(x, dtype=np.float64))}
 
     shape = layout(fit.draws, "")
     if not columns:
         raise ValueError("no numeric draws")
     n = len(next(iter(columns.values())))
+    fields = len(columns)
     metadata: Object = {}
     if fit.log_weights is not None:
+        if np.ndim(fit.log_weights) != 1:
+            raise ValueError("expected one log weight per draw")
         metadata["logWeight"] = add(
             "__log_weight", np.asarray(fit.log_weights, dtype=np.float64)
         )
-        metadata["weight"] = add("__weight", _normalise(fit.log_weights))
+        weights = fit.weights
+        assert weights is not None
+        metadata["weight"] = add("__weight", weights)
 
     def index(name: str, values: npt.ArrayLike) -> None:
         a = np.asarray(values)
-        if a.dtype.kind not in "iu" or not np.array_equal(a, a.astype(np.int32)):
+        if (
+            a.ndim != 1
+            or a.dtype.kind not in "iu"
+            or not np.array_equal(a, a.astype(np.int32))
+        ):
             raise ValueError(f"expected int32 identifiers for {name}")
         metadata[name] = add("__" + name, a.astype(np.int32))
 
@@ -365,59 +385,67 @@ def _encode(fit: Fit) -> tuple[Object, bytes]:
             raise ValueError("inconsistent per-draw statistics")
         for key in rows[0]:
             data = np.asarray([row[key] for row in rows])
-            if data.dtype.kind not in "biuf":
+            if data.ndim != 1 or data.dtype.kind not in "biuf":
                 raise ValueError(f"expected numeric or boolean statistic {key}")
             names[key] = add(
                 "__stat." + key,
                 data.astype(np.int32 if data.dtype.kind == "b" else np.float64),
             )
         metadata["stats"] = names
-    table = pa.table(columns)
-    buf = pa.BufferOutputStream()
-    with pa.ipc.new_stream(buf, table.schema) as writer:
-        writer.write_table(table)
     return dict(
+        blocks=_draws.pack(columns, fields, n, prefix, members),
         rows=n,
         layout=shape,
         metadata=metadata,
         diagnostics=_metadata(diagnostics, diagnostic=True),
         prior=fit.prior,
         logTotalmass=fit.log_total_mass,
-    ), buf.getvalue().to_pybytes()
+    )
 
 
-def _decode(result: Object, data: bytes) -> Object:
-    table = pa.ipc.open_stream(data).read_all()
+def _decode(
+    result: Object, prefix: str, members: dict[str, bytes], legacy: bool
+) -> Object:
     n = result["rows"]
-    if (
-        n < 1
-        or table.num_rows != n
-        or len(set(table.column_names)) != table.num_columns
-    ):
-        raise ValueError("invalid draw count or duplicate fields")
-    columns = dict(zip(table.column_names, table.columns, strict=True))
+    if type(n) is not int or n < 1:
+        raise ValueError("invalid draw count")
+    if legacy:
+        table = pa.ipc.open_stream(members.pop(prefix + ".arrow")).read_all()
+        if table.num_rows != n or len(set(table.column_names)) != table.num_columns:
+            raise ValueError("invalid draw count or duplicate fields")
+        columns: dict[str, Array] = {}
+        for key, col in zip(table.column_names, table.columns, strict=True):
+            if col.null_count or col.type not in (pa.int32(), pa.float64()):
+                raise ValueError(f"invalid draw column {key}")
+            columns[key] = col.to_numpy()
+    else:
+        columns = _draws.arrays(result, prefix, members)
 
     def take(name: str, integer: bool = False) -> Array:
         column = columns.pop(name, None)
         if (
             column is None
-            or column.null_count
-            or column.type != (pa.int32() if integer else pa.float64())
+            or column.shape != (n,)
+            or column.dtype != (np.int32 if integer else np.float64)
         ):
             raise ValueError(f"missing or invalid column {name}")
-        return column.to_numpy()
+        return column
 
     def read(node: Object) -> Any:
         if "fields" in node:
             return {k: read(v) for k, v in node["fields"].items()}
         if "elems" in node:
             return tuple(read(v) for v in node["elems"])
-        dims = node["dims"]
+        dims = _draws.shape(node["dims"])
 
-        def parts(keys: list[str]) -> Array:
-            if any(type(d) is not int or d < 0 for d in dims) or len(keys) != math.prod(
-                dims
-            ):
+        def parts(field: str) -> Array:
+            if not legacy:
+                x = columns.pop(node[field])
+                if x.dtype != np.float64 or x.size != n * math.prod(dims):
+                    raise ValueError("invalid draw tensor")
+                return x.reshape((n, *dims))
+            keys = node[field]
+            if len(keys) != math.prod(dims):
                 raise ValueError("wrong number of components")
             if not dims:
                 return take(keys[0])
@@ -425,25 +453,33 @@ def _decode(result: Object, data: bytes) -> Object:
                 return np.empty((n, *dims))
             return np.column_stack([take(k) for k in keys]).reshape(n, *dims)
 
-        x = parts(node["columns"])
-        return x + 1j * parts(node["imaginary"]) if "imaginary" in node else x
+        x = parts("columns" if legacy else "tensor")
+        if "imaginary" not in node:
+            return x
+        z = np.empty(x.shape, dtype=np.complex128)
+        z.real, z.imag = x, parts("imaginary")
+        return z
 
     values = read(result["layout"])
     meta = result["metadata"]
     logs = take(meta["logWeight"]) if "logWeight" in meta else None
+    original_weights = None
     if logs is not None:
         weights = _normalise(logs)
-        if "weight" in meta and not np.allclose(
-            take(meta["weight"]), weights, rtol=0, atol=1e-10
-        ):
-            raise ValueError("weights disagree with log weights")
+        if "weight" in meta:
+            stored = take(meta["weight"])
+            if np.any(stored < 0) or not np.allclose(
+                stored, weights, rtol=0, atol=1e-10
+            ):
+                raise ValueError("weights disagree with log weights")
+            original_weights = (logs.copy(), stored)
     chain = take(meta["chain"], True) if "chain" in meta else None
     draw = take(meta["draw"], True)
     diagnostics: Object = result.get("diagnostics") or {}
     if "stats" in meta:
         rows: list[Object] = [{} for _ in range(n)]
         for key, name in meta["stats"].items():
-            boolean = name in columns and columns[name].type == pa.int32()
+            boolean = name in columns and columns[name].dtype == np.int32
             for row, v in zip(rows, take(name, boolean).tolist(), strict=True):
                 row[key] = bool(v) if boolean else v
         diagnostics["samplingStats"] = [
@@ -456,32 +492,99 @@ def _decode(result: Object, data: bytes) -> Object:
         chain=chain,
         draw=draw,
         log_weights=logs,
+        _original_weights=original_weights,
         diagnostics=diagnostics,
         prior=result.get("prior"),
         log_total_mass=result.get("logTotalmass"),
     )
 
 
+def _manifest(archive: ZipFile) -> Object:
+    names = [e.filename for e in archive.infolist() if not e.is_dir()]
+    if len(set(names)) != len(names) or "run.json" not in names:
+        raise ValueError("missing run.json or duplicate members")
+    if sum(e.file_size for e in archive.infolist()) > 256 * 1024**2:
+        raise ValueError("analysis exceeds 256 MiB uncompressed")
+    manifest = json.loads(archive.read("run.json"))
+    if manifest.get("format") != "flatppl-analysis" or manifest.get("version") not in (
+        1,
+        2,
+    ):
+        raise ValueError("unsupported analysis format")
+    if manifest["version"] == 2:
+        total = sum(
+            e.file_size
+            for e in archive.infolist()
+            if not e.filename.endswith(".safetensors.zst")
+        )
+        for entry in manifest["models"]:
+            for block in entry.get("result", {}).get("blocks", []):
+                if type(block["size"]) is not int or block["size"] < 8:
+                    raise ValueError("invalid draw block size")
+                total += block["size"]
+        if total > 256 * 1024**2:
+            raise ValueError("analysis exceeds 256 MiB uncompressed")
+    hashes = manifest["sha256"]
+    if set(names) != {"run.json", *hashes}:
+        raise ValueError("missing or unexpected archive members")
+    return manifest
+
+
+def _member(archive: ZipFile, hashes: dict[str, str], name: str) -> bytes:
+    data = archive.read(_path(name))
+    if hashlib.sha256(data).hexdigest() != hashes[name]:
+        raise ValueError(f"changed analysis file {name}")
+    return data
+
+
+def load_trace(
+    path: str | Path, tensor: str, *indices: int, model_id: int = 1
+) -> Array:
+    """Read one trace from a version 2 run using one-based FlatPPL indices.
+
+    Read only the manifest and the block containing the requested component.
+    Use the tensor key from the result layout or metadata. Call load() to
+    verify every member or open a version 1 analysis.
+    """
+    with ZipFile(path) as archive:
+        manifest = _manifest(archive)
+        if manifest["version"] != 2:
+            raise ValueError("load_trace requires a version 2 run")
+        fits = [m for m in manifest["models"] if m["id"] == model_id]
+        if len(fits) != 1 or "result" not in fits[0]:
+            raise ValueError("expected one model with draws")
+        result = fits[0]["result"]
+        dims = _draws.shapes(result["layout"]).get(tensor, ())
+        if len(indices) != len(dims):
+            raise IndexError("wrong number of tensor indices")
+        offset = 0
+        for i, size in zip(indices, dims, strict=True):
+            if not 1 <= i <= size:
+                raise IndexError("tensor index out of bounds")
+            offset = offset * size + i - 1
+        n = result["rows"]
+        for i, block in enumerate(result["blocks"], 1):
+            if tensor not in block["shapes"]:
+                continue
+            width = math.prod(_draws.shape(block["shapes"][tensor]))
+            if offset < width:
+                data = _member(
+                    archive,
+                    manifest["sha256"],
+                    f"M{model_id}/draws/{i}.safetensors.zst",
+                )
+                values = _draws.unpack(data, block, n)[tensor]
+                return values.reshape(width, n)[offset].copy()
+            offset -= width
+        raise KeyError(tensor)
+
+
 def load(path: str | Path) -> Analysis:
     """Read an analysis in memory without evaluating the model or extracting files."""
     with ZipFile(path) as archive:
-        names = [e.filename for e in archive.infolist() if not e.is_dir()]
-        if len(set(names)) != len(names) or "run.json" not in names:
-            raise ValueError("missing run.json or duplicate members")
-        if sum(e.file_size for e in archive.infolist()) > 256 * 1024**2:
-            raise ValueError("analysis exceeds 256 MiB uncompressed")
-        manifest = json.loads(archive.read("run.json"))
-        if manifest.get("format") != "flatppl-analysis" or manifest.get("version") != 1:
-            raise ValueError("unsupported analysis format")
+        manifest = _manifest(archive)
         hashes = manifest["sha256"]
-        if set(names) != {"run.json", *hashes}:
-            raise ValueError("missing or unexpected archive members")
-        members: dict[str, bytes] = {}
-        for name, sha in hashes.items():
-            data = archive.read(_path(name))
-            if hashlib.sha256(data).hexdigest() != sha:
-                raise ValueError(f"changed analysis file {name}")
-            members[name] = data
+        members = {name: _member(archive, hashes, name) for name in hashes}
     fits: list[Fit] = []
     slots = manifest["view"].pop("slots", {})
     ids: set[int] = set()
@@ -499,7 +602,9 @@ def load(path: str | Path) -> Analysis:
             if k.startswith(prefix)
         }
         samples = (
-            _decode(item["result"], members.pop(f"M{number}/draws.arrow"))
+            _decode(
+                item["result"], f"M{number}/draws", members, manifest["version"] == 1
+            )
             if "result" in item
             else {}
         )

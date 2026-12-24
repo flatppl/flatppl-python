@@ -1,3 +1,4 @@
+import hashlib
 import json
 from pathlib import Path
 from zipfile import ZipFile
@@ -5,9 +6,10 @@ from zipfile import ZipFile
 import numpy as np
 import pyarrow as pa
 import pytest
+from safetensors.numpy import load as read_tensors
 
 from flatppl import flatppl
-from flatppl.runs import Analysis, Fit, load
+from flatppl.runs import Analysis, Fit, load, load_trace
 
 
 def test_analysis_with_weights_and_independent_fits(tmp_path: Path):
@@ -184,11 +186,83 @@ def test_diagnostics_follow_draws_in_interleaved_chains(tmp_path: Path):
         assert result["rows"] == 3 and result["diagnostics"]["nSamples"] == 811
         assert "samplingStats" not in result["diagnostics"]
         assert set(result["metadata"]["stats"]) == {"energy", "bad"}
-        table = pa.ipc.open_stream(archive.read("M1/draws.arrow")).read_all()
-        assert table[result["metadata"]["stats"]["energy"]].to_pylist() == [20, 10, 21]
+        raw = pa.decompress(
+            archive.read("M1/draws/1.safetensors.zst"),
+            decompressed_size=result["blocks"][0]["size"],
+            codec="zstd",
+            asbytes=True,
+        )
+        tensors = read_tensors(raw)
+        assert tensors[result["metadata"]["stats"]["energy"]].tolist() == [20, 10, 21]
     saved = load(path).models[0]
     assert saved.diagnostics["samplingStats"] == stats
     assert saved.diagnostics["ess"] == [3, None]
     analysis.save(path, include_draws=False)
     assert load(path).view["settings"]["x"] == {"op": ">", "manual": {"single": 2}}
     assert "cut" in analysis.view["settings"]["x"]
+
+
+def test_wide_tensor_and_selective_trace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    path = tmp_path / "wide.flatpplrun"
+    matrix = np.arange(3 * 2 * 133.0).reshape(3, 2, 133)
+    draws = {"a": matrix, "b": np.arange(3.0), "empty": np.empty((3, 0, 2))}
+    Analysis([Fit("p ~ Normal(0,1)", "p", draws, id=7)]).save(path)
+    restored = load(path).models[0]
+    for k, v in draws.items():
+        np.testing.assert_array_equal(restored.draws[k], v)
+    with ZipFile(path) as archive:
+        manifest = json.loads(archive.read("run.json"))
+        assert manifest["version"] == 2
+        assert manifest["models"][0]["result"]["blocks"][0]["shapes"]["a"] == [1, 64]
+        assert archive.getinfo("M7/draws/1.safetensors.zst").compress_type == 0
+    reads: list[str] = []
+    read = ZipFile.read
+
+    def track(archive: ZipFile, name: str):
+        reads.append(name)
+        return read(archive, name)
+
+    monkeypatch.setattr(ZipFile, "read", track)
+    np.testing.assert_array_equal(
+        load_trace(path, "a", 2, 67, model_id=7), matrix[:, 1, 66]
+    )
+    assert reads == ["run.json", "M7/draws/5.safetensors.zst"]
+    np.testing.assert_array_equal(load_trace(path, "b", model_id=7), draws["b"])
+    with pytest.raises(IndexError):
+        load_trace(path, "a", 1, 0, model_id=7)
+
+
+def test_version_one_arrow(tmp_path: Path):
+    path = tmp_path / "old.zip"
+    Analysis([Fit("P = Normal(0,1)", "P")]).save(path)
+    with ZipFile(path) as archive:
+        manifest = json.loads(archive.read("run.json"))
+    buf = pa.BufferOutputStream()
+    t = pa.table({"P": [4.0, 7.0], "__draw": pa.array([1, 2], type=pa.int32())})
+    with pa.ipc.new_stream(buf, t.schema) as writer:
+        writer.write_table(t)
+    raw = buf.getvalue().to_pybytes()
+    manifest["models"][0]["result"] = dict(
+        rows=2, metadata={"draw": "__draw"}, layout={"dims": [], "columns": ["P"]}
+    )
+    manifest["sha256"]["M1/draws.arrow"] = hashlib.sha256(raw).hexdigest()
+    with ZipFile(path, "w") as archive:
+        archive.writestr("run.json", json.dumps(manifest))
+        archive.writestr("M1/model/main.flatppl", "P = Normal(0,1)")
+        archive.writestr("M1/draws.arrow", raw)
+    np.testing.assert_array_equal(load(path).models[0].draws, [4.0, 7.0])
+
+
+def test_save_preserves_the_producers_rounding_until_logs_change(tmp_path: Path):
+    path = tmp_path / "weights.zip"
+    fit = Fit("P = Normal(0,1)", "P", [0.0, 1.0], log_weights=[0.0, 0.0])
+    # A producer may normalize using a different reduction order.
+    expected = np.array([np.nextafter(0.5, 0), np.nextafter(0.5, 1)])
+    fit._original_weights = (np.zeros(2), expected)
+    Analysis([fit]).save(path)
+    restored = load(path).models[0]
+    np.testing.assert_array_equal(restored.weights, expected)
+    restored.log_weights = [-np.inf, 0.0]
+    np.testing.assert_array_equal(restored.weights, [0.0, 1.0])

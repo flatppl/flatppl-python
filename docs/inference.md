@@ -76,8 +76,19 @@ a pending model. A comparison can hold both pending and completed fits.
 Use `log_weights` for weighted draws. A value of `-inf` assigns zero mass.
 The optional `chain` and `draw` arrays hold integer identifiers.
 For interleaved chains, use matching `chainId` values in `diagnostics["chainStats"]`.
-Each `M<id>/draws.arrow` holds an Arrow IPC stream. Read the member bytes
-with `pyarrow.ipc.open_stream` or `Arrow.Table` in Julia.
+Each fit stores its draws in Zstd-compressed SafeTensors blocks under
+`M<id>/draws/`. The final axis holds draws on disk. In Python,
+`Fit.draws` keeps the draw axis first. The reader also opens earlier
+Arrow archives.
+
+Use `flatppl.runs.load_trace(path, "a", 317)` for the trace of `a[317]`
+without reading the other blocks. Indices start at one, as in FlatPPL.
+Use `load_trace(path, "Q", 2, 3, model_id=7)` for `Q[2,3]` in model 7.
+A scalar needs only its tensor name. The manifest lists tensor names in
+`result.layout` and `result.metadata`. Complex tensors have separate
+real and imaginary keys. The trace reader verifies the selected block.
+Use `flatppl.runs.load(path)` to check the entire archive.
+
 The writer stores each row of `diagnostics["samplingStats"]` with its draw.
 It records missing or non-finite summary diagnostics as JSON `null`.
 Large integer seeds use decimal text in JSON. Integer draws must lie within

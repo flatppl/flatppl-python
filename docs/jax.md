@@ -45,10 +45,10 @@ derivative query. Missing rules raise an error. The default `autodiff=True`
 uses Enzyme. `optimize_forward=True` requests Enzyme passes and is incompatible
 with `autodiff="source"`.
 
-## Supported transformations with Enzyme
+## Supported transformations
 
-The pinned dependency set is JAX/jaxlib 0.12.0.1 with our Enzyme
-`0.0.15+flatppl.23` alpha wheels. See [installation](installation.md).
+The table covers the default Enzyme backend with JAX/jaxlib 0.12.0.1 and
+our `0.0.15+flatppl.23` alpha wheels. See [installation](installation.md).
 
 | Operation | Current status |
 | --- | --- |

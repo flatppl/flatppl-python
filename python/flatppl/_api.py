@@ -122,7 +122,7 @@ def native_call[**P, T](
         raise CompilationError(json.loads(str(error))) from None
 
 
-type _AD = bool | Literal["source"]
+_AD = bool | Literal["source"]
 type _ExportKey = tuple[
     str,
     _AD,

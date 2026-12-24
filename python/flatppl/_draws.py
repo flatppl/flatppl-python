@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Iterator
-from typing import Any, cast
+from typing import Any
 
 import numpy as np
 import numpy.typing as npt
@@ -96,13 +96,13 @@ def unpack(data: bytes, block: Block, n: int) -> dict[str, Array]:
     if type(size) is not int or not 8 <= size <= MAX_BYTES:
         raise ValueError("invalid draw block size")
     raw = pa.decompress(data, decompressed_size=size, codec="zstd", asbytes=True)
-    tensors = cast(dict[str, Array], load(raw))
+    tensors = load(raw)
     if tensors.keys() != block["shapes"].keys():
         raise ValueError("draw block keys do not match index")
     for key, a in tensors.items():
         if a.shape != (*shape(block["shapes"][key]), n) or a.dtype not in (
-            np.float64,
-            np.int32,
+            np.dtype(np.float64),
+            np.dtype(np.int32),
         ):
             raise ValueError(f"invalid draw tensor {key}")
     return tensors

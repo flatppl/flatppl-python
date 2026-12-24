@@ -239,35 +239,39 @@ def test_wide_tensor_and_selective_trace(
         load_trace(path, "a", 1, 0, model_id=7)
 
 
-def test_version_one_arrow(tmp_path: Path):
+@pytest.mark.parametrize("weighted", [False, True])
+def test_version_one_arrow(tmp_path: Path, weighted: bool):
     path = tmp_path / "old.zip"
     Analysis([Fit("P = Normal(0,1)", "P")]).save(path)
     with ZipFile(path) as archive:
         manifest = json.loads(archive.read("run.json"))
     buf = pa.BufferOutputStream()
     t = pa.table({"P": [4.0, 7.0], "__draw": pa.array([1, 2], type=pa.int32())})
+    metadata = {"draw": "__draw"}
+    # A producer may normalize using a different reduction order.
+    expected = np.array([np.nextafter(0.5, 0), np.nextafter(0.5, 1)])
+    if weighted:
+        t = t.append_column("__log_weight", pa.array([0.0, 0.0]))
+        t = t.append_column("__weight", pa.array(expected))
+        metadata.update(logWeight="__log_weight", weight="__weight")
     with pa.ipc.new_stream(buf, t.schema) as writer:
         writer.write_table(t)
     raw = buf.getvalue().to_pybytes()
     manifest["models"][0]["result"] = dict(
-        rows=2, metadata={"draw": "__draw"}, layout={"dims": [], "columns": ["P"]}
+        rows=2, metadata=metadata, layout={"dims": [], "columns": ["P"]}
     )
     manifest["sha256"]["M1/draws.arrow"] = hashlib.sha256(raw).hexdigest()
     with ZipFile(path, "w") as archive:
         archive.writestr("run.json", json.dumps(manifest))
         archive.writestr("M1/model/main.flatppl", "P = Normal(0,1)")
         archive.writestr("M1/draws.arrow", raw)
-    np.testing.assert_array_equal(load(path).models[0].draws, [4.0, 7.0])
-
-
-def test_save_preserves_the_producers_rounding_until_logs_change(tmp_path: Path):
-    path = tmp_path / "weights.zip"
-    fit = Fit("P = Normal(0,1)", "P", [0.0, 1.0], log_weights=[0.0, 0.0])
-    # A producer may normalize using a different reduction order.
-    expected = np.array([np.nextafter(0.5, 0), np.nextafter(0.5, 1)])
-    fit._original_weights = (np.zeros(2), expected)
-    Analysis([fit]).save(path)
+    analysis = load(path)
+    np.testing.assert_array_equal(analysis.models[0].draws, [4.0, 7.0])
+    analysis.save(path)
     restored = load(path).models[0]
+    if not weighted:
+        assert restored.weights is None
+        return
     np.testing.assert_array_equal(restored.weights, expected)
     restored.log_weights = [-np.inf, 0.0]
     np.testing.assert_array_equal(restored.weights, [0.0, 1.0])

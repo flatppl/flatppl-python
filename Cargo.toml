@@ -15,7 +15,7 @@ crate-type = ["rlib", "cdylib"]
 extension = ["dep:pyo3", "dep:flatppl-python-api", "flatppl-python-api/extension"]
 
 [dependencies]
-flatppl-python-api = { git = "https://github.com/flatppl/flatppl-rust", rev = "a05f83eabc3a6c16b74881d08393df0ed6945a4b", optional = true }
+flatppl-python-api = { git = "https://github.com/flatppl/flatppl-rust", rev = "f61848de4e46708244f126d2d113668f3907b63c", optional = true }
 pyo3 = { version = "0.30", optional = true }
 
 [profile.release]

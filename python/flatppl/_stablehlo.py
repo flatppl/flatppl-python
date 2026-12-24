@@ -2,7 +2,7 @@
 
 from collections.abc import Callable
 from functools import partial
-from typing import Any
+from typing import Any, cast
 
 import jax
 import numpy as np
@@ -49,6 +49,7 @@ def execute(
 # that part using Rust's VJP without forming a dense Jacobian. Passing the
 # primal arguments explicitly lets JAX differentiate the products again.
 type _Arrays = tuple[jax.Array, ...]
+type _Tangents = tuple[jax.Array | ad.Zero, ...]
 type _Product = Callable[[_Arrays, _Arrays], _Arrays]
 
 _product = core.Primitive("flatppl_direction")
@@ -72,12 +73,15 @@ def _product_shape(
 mlir.register_lowering(_product, mlir.lower_fun(_apply, multiple_results=True))  # pyright: ignore[reportUnknownMemberType]
 
 
-def _instantiate(values: _Arrays) -> _Arrays:
-    return tuple(ad.instantiate_zeros(value) for value in values)  # pyright: ignore[reportUnknownMemberType]
+def _instantiate(values: _Tangents) -> _Arrays:
+    return tuple(
+        cast(jax.Array, ad.instantiate_zeros(value))  # pyright: ignore[reportUnknownMemberType]
+        for value in values
+    )
 
 
 def _transpose(
-    bars: _Arrays, *args: Any, count: int, pull: _Product, **_: Any
+    bars: _Tangents, *args: Any, count: int, pull: _Product, **_: Any
 ) -> tuple[Any, ...]:
     weights = _instantiate(bars)
     cotangents = pull(args[:count], weights)
@@ -91,7 +95,9 @@ def _transpose(
     )
 
 
-def _jvp(primals: _Arrays, tangents: _Arrays, **params: Any) -> tuple[_Arrays, _Arrays]:
+def _jvp(
+    primals: _Arrays, tangents: _Tangents, **params: Any
+) -> tuple[_Arrays, _Arrays]:
     return jax.jvp(  # pyright: ignore[reportUnknownMemberType]
         partial(_apply, **params), primals, _instantiate(tangents)
     )

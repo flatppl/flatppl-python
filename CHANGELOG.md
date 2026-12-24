@@ -7,6 +7,10 @@ tagged release.
 
 ### Added
 
+- Portable runs store shaped draws in compressed SafeTensors blocks.
+  `flatppl.runs.load_trace` reads a single component by its FlatPPL indices.
+  `flatppl.runs.load` also reads earlier Arrow runs.
+
 - FlatPPL queries can differentiate Bessel functions with respect to the order
   and the regularized incomplete beta function with respect to either shape.
   The compiler preserves real and imaginary parts through broadcasts and sums.

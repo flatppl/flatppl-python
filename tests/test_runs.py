@@ -1,13 +1,16 @@
+import hashlib
 import json
 from pathlib import Path
+from typing import Any
 from zipfile import ZipFile
 
 import numpy as np
 import pyarrow as pa
 import pytest
+from safetensors.numpy import load as read_tensors
 
-from flatppl import flatppl
-from flatppl.runs import Analysis, Fit, load
+from flatppl import _draws, flatppl
+from flatppl.runs import Analysis, Fit, load, load_trace
 
 
 def test_analysis_with_weights_and_independent_fits(tmp_path: Path):
@@ -184,11 +187,119 @@ def test_diagnostics_follow_draws_in_interleaved_chains(tmp_path: Path):
         assert result["rows"] == 3 and result["diagnostics"]["nSamples"] == 811
         assert "samplingStats" not in result["diagnostics"]
         assert set(result["metadata"]["stats"]) == {"energy", "bad"}
-        table = pa.ipc.open_stream(archive.read("M1/draws.arrow")).read_all()
-        assert table[result["metadata"]["stats"]["energy"]].to_pylist() == [20, 10, 21]
+        raw = pa.decompress(
+            archive.read("M1/draws/1.safetensors.zst"),
+            decompressed_size=result["blocks"][0]["size"],
+            codec="zstd",
+            asbytes=True,
+        )
+        tensors = read_tensors(raw)
+        assert tensors[result["metadata"]["stats"]["energy"]].tolist() == [20, 10, 21]
     saved = load(path).models[0]
     assert saved.diagnostics["samplingStats"] == stats
     assert saved.diagnostics["ess"] == [3, None]
     analysis.save(path, include_draws=False)
     assert load(path).view["settings"]["x"] == {"op": ">", "manual": {"single": 2}}
     assert "cut" in analysis.view["settings"]["x"]
+
+
+def test_wide_tensor_and_selective_trace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    path = tmp_path / "wide.flatpplrun"
+    matrix = np.arange(3 * 2 * 133.0).reshape(3, 2, 133)
+    draws = {"a": matrix, "b": np.arange(3.0), "empty": np.empty((3, 0, 2))}
+    Analysis([Fit("p ~ Normal(0,1)", "p", draws, id=7)]).save(path)
+    restored = load(path).models[0]
+    for k, v in draws.items():
+        np.testing.assert_array_equal(restored.draws[k], v)
+    with ZipFile(path) as archive:
+        manifest = json.loads(archive.read("run.json"))
+        assert manifest["version"] == 2
+        assert manifest["models"][0]["result"]["blocks"][0]["shapes"]["a"] == [1, 64]
+        assert archive.getinfo("M7/draws/1.safetensors.zst").compress_type == 0
+    reads: list[str] = []
+    read = ZipFile.read
+
+    def track(archive: ZipFile, name: str):
+        reads.append(name)
+        return read(archive, name)
+
+    monkeypatch.setattr(ZipFile, "read", track)
+    np.testing.assert_array_equal(
+        load_trace(path, "a", 2, 67, model_id=7), matrix[:, 1, 66]
+    )
+    assert reads == ["run.json", "M7/draws/5.safetensors.zst"]
+    index: Any = np.uint8(133)
+    np.testing.assert_array_equal(
+        load_trace(path, "a", 2, index, model_id=7), matrix[:, 1, 132]
+    )
+    np.testing.assert_array_equal(load_trace(path, "b", model_id=7), draws["b"])
+    with pytest.raises(IndexError):
+        load_trace(path, "a", 1, 0, model_id=7)
+
+
+@pytest.mark.parametrize("weighted", [False, True])
+def test_version_one_arrow(tmp_path: Path, weighted: bool):
+    path = tmp_path / "old.zip"
+    Analysis([Fit("P = Normal(0,1)", "P")]).save(path)
+    with ZipFile(path) as archive:
+        manifest = json.loads(archive.read("run.json"))
+    buf = pa.BufferOutputStream()
+    t = pa.table({"P": [4.0, 7.0], "__draw": pa.array([1, 2], type=pa.int32())})
+    metadata = {"draw": "__draw"}
+    # A producer may normalize using a different reduction order.
+    expected = np.array([np.nextafter(0.5, 0), np.nextafter(0.5, 1)])
+    if weighted:
+        t = t.append_column("__log_weight", pa.array([0.0, 0.0]))
+        t = t.append_column("__weight", pa.array(expected))
+        metadata.update(logWeight="__log_weight", weight="__weight")
+    with pa.ipc.new_stream(buf, t.schema) as writer:
+        writer.write_table(t)
+    raw = buf.getvalue().to_pybytes()
+    manifest["models"][0]["result"] = dict(
+        rows=2, metadata=metadata, layout={"dims": [], "columns": ["P"]}
+    )
+    manifest["sha256"]["M1/draws.arrow"] = hashlib.sha256(raw).hexdigest()
+    with ZipFile(path, "w") as archive:
+        archive.writestr("run.json", json.dumps(manifest))
+        archive.writestr("M1/model/main.flatppl", "P = Normal(0,1)")
+        archive.writestr("M1/draws.arrow", raw)
+    analysis = load(path)
+    np.testing.assert_array_equal(analysis.models[0].draws, [4.0, 7.0])
+    analysis.save(path)
+    restored = load(path).models[0]
+    if not weighted:
+        assert restored.weights is None
+        return
+    np.testing.assert_array_equal(restored.weights, expected)
+    restored.log_weights = [-np.inf, 0.0]
+    np.testing.assert_array_equal(restored.weights, [0.0, 1.0])
+
+
+def test_invalid_layout_disagrees_with_split_matrix(tmp_path: Path):
+    path = tmp_path / "matrix.zip"
+    Analysis([Fit("P = Normal(0,1)", "P", {"a": np.zeros((3, 64, 32))})]).save(path)
+    with ZipFile(path) as archive:
+        members = {name: archive.read(name) for name in archive.namelist()}
+    manifest = json.loads(members.pop("run.json"))
+    manifest["models"][0]["result"]["layout"]["fields"]["a"]["dims"] = [32, 64]
+    with ZipFile(path, "w") as archive:
+        archive.writestr("run.json", json.dumps(manifest))
+        for name, data in members.items():
+            archive.writestr(name, data)
+    with pytest.raises(ValueError, match="wrong draw shape"):
+        load(path)
+    with pytest.raises(ValueError, match="wrong draw shape"):
+        load_trace(path, "a", 1, 1)
+
+
+def test_save_checks_expanded_size_before_replacing_a_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    path = tmp_path / "existing.zip"
+    path.write_bytes(b"previous result")
+    monkeypatch.setattr(_draws, "MAX_BYTES", 4096)
+    with pytest.raises(ValueError, match="uncompressed"):
+        Analysis([Fit("P = Normal(0,1)", "P", np.zeros((128, 32)))]).save(path)
+    assert path.read_bytes() == b"previous result"

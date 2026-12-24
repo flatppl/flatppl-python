@@ -18,6 +18,7 @@ dependencies = [
     "jaxlib==0.12.0.1",
     "numpy>=2",
     "pyarrow>=25",
+    "safetensors>=0.5",
     # Unsupported targets must still require the fork.
     'enzyme-ad==0.0.15+flatppl.23 ; (sys_platform != "darwin" or platform_machine != "arm64") and (sys_platform != "linux" or (platform_machine != "x86_64" and platform_machine != "aarch64"))',
     'enzyme-ad @ https://github.com/BJMCox/Enzyme-JAX/releases/download/flatppl-alpha.23/enzyme_ad-0.0.15%2Bflatppl.23-cp312-cp312-macosx_14_0_arm64.whl#sha256=5878a1b64f203a32a0f00fcd3b0014835592617b240dd1a9398a7a3d432435ef ; python_version == "3.12" and sys_platform == "darwin" and platform_machine == "arm64"',

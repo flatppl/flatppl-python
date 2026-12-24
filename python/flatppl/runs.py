@@ -255,6 +255,9 @@ class Analysis:
         payload = json.dumps(
             _metadata(manifest), allow_nan=False, ensure_ascii=False, indent=2
         )
+        sizes = {k: len(v) for k, v in members.items()}
+        sizes["run.json"] = len(payload.encode())
+        _check_size(models, sizes)
         with ZipFile(path, "w", compression=ZIP_DEFLATED) as archive:
             archive.writestr("run.json", payload)
             for key, data in members.items():
@@ -500,11 +503,25 @@ def _decode(
     )
 
 
+def _check_size(models: list[Object], sizes: dict[str, int]) -> None:
+    """Apply the same size limit before saving and when reading draw blocks."""
+    total = sum(sizes.values())
+    if total > _draws.MAX_BYTES:
+        raise ValueError("analysis exceeds 256 MiB uncompressed")
+    for entry in models:
+        for i, block in enumerate(entry.get("result", {}).get("blocks", []), 1):
+            if type(block["size"]) is not int or block["size"] < 8:
+                raise ValueError("invalid draw block size")
+            total += block["size"] - sizes[f"M{entry['id']}/draws/{i}.safetensors.zst"]
+    if total > _draws.MAX_BYTES:
+        raise ValueError("analysis exceeds 256 MiB uncompressed")
+
+
 def _manifest(archive: ZipFile) -> Object:
     names = [e.filename for e in archive.infolist() if not e.is_dir()]
     if len(set(names)) != len(names) or "run.json" not in names:
         raise ValueError("missing run.json or duplicate members")
-    if sum(e.file_size for e in archive.infolist()) > 256 * 1024**2:
+    if sum(e.file_size for e in archive.infolist()) > _draws.MAX_BYTES:
         raise ValueError("analysis exceeds 256 MiB uncompressed")
     manifest = json.loads(archive.read("run.json"))
     if manifest.get("format") != "flatppl-analysis" or manifest.get("version") not in (
@@ -513,20 +530,12 @@ def _manifest(archive: ZipFile) -> Object:
     ):
         raise ValueError("unsupported analysis format")
     if manifest["version"] == 2:
-        total = sum(
-            e.file_size
-            for e in archive.infolist()
-            if not e.filename.endswith(".safetensors.zst")
+        _check_size(
+            manifest["models"], {e.filename: e.file_size for e in archive.infolist()}
         )
         for entry in manifest["models"]:
             if "result" in entry:
                 _draws.check_tiles(entry["result"])
-            for block in entry.get("result", {}).get("blocks", []):
-                if type(block["size"]) is not int or block["size"] < 8:
-                    raise ValueError("invalid draw block size")
-                total += block["size"]
-        if total > 256 * 1024**2:
-            raise ValueError("analysis exceeds 256 MiB uncompressed")
     hashes = manifest["sha256"]
     if set(names) != {"run.json", *hashes}:
         raise ValueError("missing or unexpected archive members")

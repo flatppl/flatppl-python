@@ -9,7 +9,7 @@ import pyarrow as pa
 import pytest
 from safetensors.numpy import load as read_tensors
 
-from flatppl import flatppl
+from flatppl import _draws, flatppl
 from flatppl.runs import Analysis, Fit, load, load_trace
 
 
@@ -288,3 +288,14 @@ def test_invalid_layout_disagrees_with_split_matrix(tmp_path: Path):
         load(path)
     with pytest.raises(ValueError, match="wrong draw shape"):
         load_trace(path, "a", 1, 1)
+
+
+def test_save_checks_expanded_size_before_replacing_a_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    path = tmp_path / "existing.zip"
+    path.write_bytes(b"previous result")
+    monkeypatch.setattr(_draws, "MAX_BYTES", 4096)
+    with pytest.raises(ValueError, match="uncompressed"):
+        Analysis([Fit("P = Normal(0,1)", "P", np.zeros((128, 32)))]).save(path)
+    assert path.read_bytes() == b"previous result"

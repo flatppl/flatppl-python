@@ -13,7 +13,7 @@ from safetensors.numpy import load, save
 
 type Array = npt.NDArray[Any]
 type Block = dict[str, Any]
-_LIMIT = 256 * 1024**2
+MAX_BYTES = 256 * 1024**2
 
 
 def _capacity(n: int, size: int = 0) -> int:
@@ -93,7 +93,7 @@ def shape(dims: list[int]) -> tuple[int, ...]:
 def unpack(data: bytes, block: Block, n: int) -> dict[str, Array]:
     """Decode one bounded frame and compare its header with the run index."""
     size = block["size"]
-    if type(size) is not int or not 8 <= size <= _LIMIT:
+    if type(size) is not int or not 8 <= size <= MAX_BYTES:
         raise ValueError("invalid draw block size")
     raw = pa.decompress(data, decompressed_size=size, codec="zstd", asbytes=True)
     tensors = cast(dict[str, Array], load(raw))

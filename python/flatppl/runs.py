@@ -6,6 +6,7 @@ import hashlib
 import io
 import json
 import math
+import operator
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -518,6 +519,8 @@ def _manifest(archive: ZipFile) -> Object:
             if not e.filename.endswith(".safetensors.zst")
         )
         for entry in manifest["models"]:
+            if "result" in entry:
+                _draws.check_tiles(entry["result"])
             for block in entry.get("result", {}).get("blocks", []):
                 if type(block["size"]) is not int or block["size"] < 8:
                     raise ValueError("invalid draw block size")
@@ -558,7 +561,8 @@ def load_trace(
         if len(indices) != len(dims):
             raise IndexError("wrong number of tensor indices")
         offset = 0
-        for i, size in zip(indices, dims, strict=True):
+        for index, size in zip(indices, dims, strict=True):
+            i = operator.index(index)
             if not 1 <= i <= size:
                 raise IndexError("tensor index out of bounds")
             offset = offset * size + i - 1

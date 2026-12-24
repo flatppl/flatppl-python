@@ -1,6 +1,7 @@
 import hashlib
 import json
 from pathlib import Path
+from typing import Any
 from zipfile import ZipFile
 
 import numpy as np
@@ -229,6 +230,10 @@ def test_wide_tensor_and_selective_trace(
         load_trace(path, "a", 2, 67, model_id=7), matrix[:, 1, 66]
     )
     assert reads == ["run.json", "M7/draws/5.safetensors.zst"]
+    index: Any = np.uint8(133)
+    np.testing.assert_array_equal(
+        load_trace(path, "a", 2, index, model_id=7), matrix[:, 1, 132]
+    )
     np.testing.assert_array_equal(load_trace(path, "b", model_id=7), draws["b"])
     with pytest.raises(IndexError):
         load_trace(path, "a", 1, 0, model_id=7)
@@ -266,3 +271,20 @@ def test_save_preserves_the_producers_rounding_until_logs_change(tmp_path: Path)
     np.testing.assert_array_equal(restored.weights, expected)
     restored.log_weights = [-np.inf, 0.0]
     np.testing.assert_array_equal(restored.weights, [0.0, 1.0])
+
+
+def test_invalid_layout_disagrees_with_split_matrix(tmp_path: Path):
+    path = tmp_path / "matrix.zip"
+    Analysis([Fit("P = Normal(0,1)", "P", {"a": np.zeros((3, 64, 32))})]).save(path)
+    with ZipFile(path) as archive:
+        members = {name: archive.read(name) for name in archive.namelist()}
+    manifest = json.loads(members.pop("run.json"))
+    manifest["models"][0]["result"]["layout"]["fields"]["a"]["dims"] = [32, 64]
+    with ZipFile(path, "w") as archive:
+        archive.writestr("run.json", json.dumps(manifest))
+        for name, data in members.items():
+            archive.writestr(name, data)
+    with pytest.raises(ValueError, match="wrong draw shape"):
+        load(path)
+    with pytest.raises(ValueError, match="wrong draw shape"):
+        load_trace(path, "a", 1, 1)

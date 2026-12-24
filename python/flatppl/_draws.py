@@ -16,18 +16,25 @@ type Block = dict[str, Any]
 _LIMIT = 256 * 1024**2
 
 
-def _tiles(a: Array, cap: int) -> Iterator[Array]:
-    """Split outside the largest inner slice that fits, keeping the draw axis last."""
-    if math.prod(a.shape[:-1]) <= cap:
-        yield a
+def _capacity(n: int, size: int = 0) -> int:
+    # Very wide, short arrays would otherwise exceed the ZIP entry limit.
+    return max(1, min(max(64, (size + 2047) // 2048), (16 * 1024**2) // (8 * n)))
+
+
+def _tiles(dims: tuple[int, ...], n: int) -> Iterator[tuple[int, ...]]:
+    """Keep the largest complete inner slice that fits in each block."""
+    size = math.prod(dims)
+    cap = _capacity(n, size)
+    if size <= cap:
+        yield dims
         return
     axis = 0
-    while math.prod(a.shape[axis + 1 : -1]) > cap:
+    while math.prod(dims[axis + 1 :]) > cap:
         axis += 1
-    step = cap // math.prod(a.shape[axis + 1 : -1])
-    for outer in np.ndindex(a.shape[:axis]):
-        for i in range(0, a.shape[axis], step):
-            yield a[(*(slice(j, j + 1) for j in outer), slice(i, i + step))]
+    step = cap // math.prod(dims[axis + 1 :])
+    for _ in range(math.prod(dims[:axis])):
+        for start in range(0, dims[axis], step):
+            yield (1,) * axis + (min(step, dims[axis] - start),) + dims[axis + 1 :]
 
 
 def pack(
@@ -38,7 +45,7 @@ def pack(
     members: dict[str, bytes],
 ) -> list[Block]:
     """Keep small runs together and index the shapes of wide tensor slices."""
-    cap = max(1, min(64, (16 * 1024**2) // (8 * n)))
+    cap = _capacity(n)
     wide = sum(a.size // n for a in list(values.values())[:fields]) > cap
     blocks: list[Block] = []
     batch: dict[str, Array] = {}
@@ -61,13 +68,17 @@ def pack(
     for index, (key, array) in enumerate(values.items()):
         if wide and index == fields:
             flush()
-        for tile in _tiles(np.moveaxis(array, 0, -1), cap):
+        traces = array.reshape(n, -1).T
+        start = 0
+        for dims in _tiles(array.shape[1:], n):
+            end = start + math.prod(dims)
             if (
                 key in batch
-                or sum(a.size for a in batch.values()) + tile.size > cap * n
+                or sum(a.size for a in batch.values()) + (end - start) * n > cap * n
             ):
                 flush()
-            batch[key] = np.ascontiguousarray(tile)
+            batch[key] = np.ascontiguousarray(traces[start:end].reshape((*dims, n)))
+            start = end
     flush()
     return blocks
 
@@ -106,10 +117,26 @@ def shapes(layout: Block) -> dict[str, tuple[int, ...]]:
     return {layout[k]: dims for k in ("tensor", "imaginary") if k in layout}
 
 
+def check_tiles(result: Block) -> None:
+    """Check all declared slices against the layout without opening the data."""
+    n = result["rows"]
+    if type(n) is not int or n < 1:
+        raise ValueError("invalid draw count")
+    shapes_by_key = shapes(result["layout"])
+    tiles = {key: _tiles(dims, n) for key, dims in shapes_by_key.items()}
+    for block in result["blocks"]:
+        for key, dims in block["shapes"].items():
+            if key not in tiles:
+                tiles[key] = _tiles((), n)
+            if next(tiles[key], None) != shape(dims):
+                raise ValueError(f"wrong draw shape for {key}")
+    if any(next(pieces, None) is not None for pieces in tiles.values()):
+        raise ValueError("incomplete draw tensor")
+
+
 def arrays(result: Block, prefix: str, members: dict[str, bytes]) -> dict[str, Array]:
     """Join contiguous pieces before restoring each model axis in the caller."""
     n = result["rows"]
-    expected = shapes(result["layout"])
     parts: dict[str, list[Array]] = {}
     for i, block in enumerate(result["blocks"], 1):
         tensors = unpack(members.pop(f"{prefix}/{i}.safetensors.zst"), block, n)
@@ -117,12 +144,7 @@ def arrays(result: Block, prefix: str, members: dict[str, bytes]) -> dict[str, A
             parts.setdefault(key, []).append(a)
     out: dict[str, Array] = {}
     for key, pieces in parts.items():
-        dims = expected.get(key, ())
-        if any(a.ndim != len(dims) + 1 for a in pieces):
-            raise ValueError(f"wrong rank for {key}")
         if len(pieces) == 1:
-            if pieces[0].shape[:-1] != dims:
-                raise ValueError(f"wrong shape for {key}")
             out[key] = np.moveaxis(pieces[0], -1, 0)
         else:
             if any(a.dtype != np.float64 or a.ndim < 2 for a in pieces):

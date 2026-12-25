@@ -7,6 +7,11 @@ tagged release.
 
 ### Added
 
+- `Module.compile(autodiff="source")` and `Module.compile_transformed(autodiff="source")`
+  use the Rust compiler to differentiate queries. JAX can request a joint score
+  and gradient, a Jacobian-vector product or a vector-Jacobian product.
+  Enzyme remains the default.
+
 - Portable runs store shaped draws in compressed SafeTensors blocks.
   `flatppl.runs.load_trace` reads a single component by its FlatPPL indices.
   `flatppl.runs.load` also reads earlier Arrow runs.

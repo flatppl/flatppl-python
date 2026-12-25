@@ -169,4 +169,5 @@ class Module:
         target: str = "cpu",
         sufficient_statistics: bool = True,
         prepare_fixed_data: bool = False,
+        derivatives: Sequence[tuple[str, Sequence[str]]] | None = None,
     ) -> str: ...

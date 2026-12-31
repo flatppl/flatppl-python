@@ -364,6 +364,29 @@ def test_parameters_outside_their_sets_give_nan_by_default():
     assert np.isnan(query.compile()(0.3, -1.0, 0.7))
 
 
+@pytest.mark.parametrize("output", ["ifelse(flag, 5, 6)", "flag", "(score, flag)"])
+def test_parameter_checks_raise_for_discrete_outputs_by_default(output: str):
+    query = flatppl(f"""
+        sigma = external(reals)
+        inputs = sigma
+        score = logdensityof(Normal(0.0, sigma), 0.0)
+        flag = score < 0.0
+        outputs = {output}
+    """)
+    function = query.compile()
+    assert function.schema["runtime_status"]["codes"] == (9,)
+    with pytest.raises(
+        checkify.JaxRuntimeError, match="outside its declared value set"
+    ):
+        function(-1.0)
+    for mode in ("nan", "raise"):
+        mapped = jax.jit(jax.vmap(checkify.checkify(query.compile(checks=mode))))
+        error, _ = mapped(jnp.array([1.0, -1.0, 2.0], dtype=jnp.float32))
+        assert "at mapped index 1" in error.get()
+        error, _ = mapped(jnp.array([1.0, 1.0, 2.0], dtype=jnp.float32))
+        error.throw()
+
+
 def test_other_checks_still_raise_by_default():
     function = flatppl("""
         sigma = external(reals)

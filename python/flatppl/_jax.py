@@ -627,7 +627,7 @@ def _check_status(error: jax.Array) -> None:
     )
     checkify.check(  # pyright: ignore[reportUnknownMemberType]
         jnp.all(error != PARAMETER_OUTSIDE_SET),
-        "FlatPPL distribution parameter is outside its declared value set",
+        "FlatPPL assertion failed or a distribution parameter is outside its declared value set",
     )
     checkify.check(  # pyright: ignore[reportUnknownMemberType]
         jnp.all(error != 10), "FlatPPL numerical algorithm did not converge"
@@ -653,9 +653,8 @@ class CompiledFunction:
     :meth:`flatppl.Module.compile` returns instances. Calls take the query's inputs
     and return its outputs as described in :doc:`/values`. The function works
     under ``jax.jit``, ``jax.grad``, ``jax.vmap`` and sharding; see
-    :doc:`/jax`. Queries with runtime checks other than parameter value sets
-    require ``checkify.checkify`` around the staged computation before
-    ``jax.jit``, as does ``checks="raise"``.
+    :doc:`/jax`. Wrap queries with runtime checks in ``checkify.checkify``
+    before ``jax.jit``, except when all checks report failures as NaN.
 
     Attributes:
         stablehlo: The emitted StableHLO text of the unbatched query.
@@ -727,7 +726,13 @@ class CompiledFunction:
         nan_index = check_index = None
         if status := exported.get("runtime_status"):
             codes = set(status.get("codes", range(1, 10)))
-            if checks == "nan" and PARAMETER_OUTSIDE_SET in codes:
+            # One status covers the whole call. Every result must be able
+            # to carry NaN before we can clear that status.
+            if (
+                checks == "nan"
+                and PARAMETER_OUTSIDE_SET in codes
+                and all(np.dtype(x["dtype"]).kind in "fc" for x in outputs)
+            ):
                 nan_index = status["index"]
                 codes.remove(PARAMETER_OUTSIDE_SET)
             if codes:

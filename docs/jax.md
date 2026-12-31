@@ -159,8 +159,11 @@ declares for it, such as `sigma = elementof(posreals)` for `Normal`. The
 `checks` option of {meth}`~flatppl.Module.compile` selects how a parameter
 outside its set reports:
 
-- `checks="nan"` (the default) makes that call's floating-point results NaN.
-  It needs no `checkify`, and an MCMC sampler rejects the point as a proposal.
+- `checks="nan"` (the default) returns NaN when all outputs are real or
+  complex. This lets an MCMC sampler reject the proposal without `checkify`.
+  If any output contains integers or booleans, including an RNG state, the
+  whole call reports the error through `checkify` because those values cannot
+  represent NaN.
 - `checks="raise"` reports it through `checkify` like the other checks.
 
 NaN parameters propagate in both modes. A parameter that a transform keeps in
@@ -225,9 +228,8 @@ which checkify cannot enclose after batching. Call `error.throw()` on the return
 error after the compiled call, as in the
 [complete regression workflow](examples/regression_workflow.rst).
 
-Plain `jax.jit(select)` cannot stage an unhandled check. Queries without runtime
-checks, or whose only checks are parameter value sets in the default
-`checks="nan"` mode, need no `checkify` wrapper.
+Plain `jax.jit(select)` cannot stage an unhandled check. You can omit
+`checkify` if the query has no runtime checks or all failures produce NaN.
 
 JAX 0.12.0.1 cannot reduce errors from some empty nested maps when differentiation
 encloses the map. Handle an empty batch before that composition, or map the

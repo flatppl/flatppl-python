@@ -449,7 +449,8 @@ def test_mapped_lkj_iid_sampling_preserves_matrix_cells_and_rng(
             (concentrations[:, 0], mapped),
             (concentrations, jax.vmap(mapped, in_axes=(None, 0))),
         ):
-            actual = jax.jit(evaluate)(state, points)
+            error, actual = jax.jit(checkify.checkify(evaluate))(state, points)
+            error.throw()
             assert actual[0].shape == (*points.shape, *cell_shape)
             assert actual[1].shape == (*points.shape, 2)
             per_lane = [draw(state, eta) for eta in points.reshape(-1)]

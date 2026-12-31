@@ -1058,9 +1058,10 @@ class Module:
                 score. Use :meth:`prepare_likelihood` to bind live inputs.
             checks: How a distribution parameter outside its declared value
                 set, such as ``sigma <= 0`` for ``Normal``, reports. ``"nan"``
-                makes that call's floating-point results NaN, needs no
-                ``checkify``, and lets a sampler reject the point. ``"raise"``
-                reports it through ``checkify`` like the other runtime checks.
+                returns NaN when all outputs are real or complex, so a sampler
+                can reject the point without ``checkify``. If any output contains
+                integers or booleans, it behaves like ``"raise"``, which reports
+                the error through ``checkify``.
                 Index, solve and seed checks raise in both modes. See
                 :doc:`/jax`.
 

@@ -159,8 +159,9 @@ declares for it, such as `sigma = elementof(posreals)` for `Normal`. The
 `checks` option of {meth}`~flatppl.Module.compile` selects how a parameter
 outside its set reports:
 
-- `checks="nan"` (the default) returns NaN when all outputs are real or
-  complex. This lets an MCMC sampler reject the proposal without `checkify`.
+- `checks="nan"` (the default) returns NaN for values and gradients when all
+  outputs are real or complex. This lets a sampler reject the proposal without
+  `checkify`.
   If any output contains integers or booleans, including an RNG state, the
   whole call reports the error through `checkify` because those values cannot
   represent NaN.

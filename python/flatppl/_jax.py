@@ -407,7 +407,7 @@ def _compiled_call(
             return (
                 values
                 if status_index is None
-                else _mask_parameters(values, status_index)
+                else _mask_parameters(values, status_index, args if autodiff else ())
             )
 
         program: _Call = jax.jit(evaluate, static_argnums=0)  # pyright: ignore[reportUnknownMemberType]
@@ -578,7 +578,8 @@ def run_preparation(preparation: Export) -> tuple[jax.Array, ...] | None:
 PARAMETER_OUTSIDE_SET = 9
 
 
-def _nan_where(invalid: jax.Array, leaf: jax.Array) -> jax.Array:
+@jax.custom_jvp
+def _nan_where(invalid: jax.Array, leaf: jax.Array, *inputs: jax.Array) -> jax.Array:
     """``leaf`` with NaN in the calls ``invalid`` marks; other kinds unchanged."""
     if not jnp.issubdtype(leaf.dtype, jnp.inexact):
         return leaf
@@ -586,14 +587,35 @@ def _nan_where(invalid: jax.Array, leaf: jax.Array) -> jax.Array:
     return jnp.where(mask, jnp.nan, leaf)
 
 
+@partial(_nan_where.defjvp, symbolic_zeros=True)  # pyright: ignore[reportArgumentType]
+def _nan_derivative(
+    primals: tuple[jax.Array, ...], tangents: tuple[Any, ...]
+) -> tuple[jax.Array, jax.Array]:
+    # Differentiating where(invalid, NaN, value) gives a zero gradient
+    # on failure. Invalidate every active partial, even for a constant
+    # output. The source AD route already masks its exported partials.
+    invalid, leaf, *_ = primals
+    value = _nan_where(*primals)
+    tangent = tangents[1]
+    if isinstance(tangent, SymbolicZero):
+        tangent = jnp.zeros_like(leaf)  # pyright: ignore[reportUnknownMemberType]
+    bad = jnp.where(invalid, jnp.nan, 0).astype(leaf.dtype)
+    for direction in tangents[2:]:
+        if isinstance(direction, SymbolicZero) or direction.dtype == jax.dtypes.float0:
+            continue
+        active = jnp.sum(jnp.where(invalid, direction.real, 0))
+        tangent = tangent + bad * active.astype(leaf.dtype)
+    return value, tangent
+
+
 def _mask_parameters(
-    values: tuple[jax.Array, ...], status_index: int
+    values: tuple[jax.Array, ...], status_index: int, inputs: tuple[jax.Array, ...] = ()
 ) -> tuple[jax.Array, ...]:
     invalid = values[status_index] == PARAMETER_OUTSIDE_SET
     return tuple(
         jnp.where(invalid, 0, value)
         if i == status_index
-        else _nan_where(invalid, value)
+        else _nan_where(invalid, value, *inputs)
         for i, value in enumerate(values)
     )
 

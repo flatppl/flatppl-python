@@ -346,10 +346,11 @@ def test_parameters_outside_their_sets_give_nan_by_default():
     np.testing.assert_allclose(d_mu, z / 1.2, rtol=1e-5)
     np.testing.assert_allclose(d_sigma, (z * z - 1) / 1.2, rtol=1e-5)
     for sigma in (0.0, -1.0):
-        value, _ = value_and_grad(
+        value, (d_mu, d_sigma) = value_and_grad(
             jnp.float32(0.3), jnp.float32(sigma), jnp.float32(0.7)
         )
         assert np.isnan(value)
+        assert np.isnan(d_mu) and np.isnan(d_sigma)
     mapped = jax.jit(jax.vmap(function, in_axes=(None, 0, None)))
     values = mapped(
         jnp.float32(0.3), jnp.array([1.2, -1.0], jnp.float32), jnp.float32(0.7)

@@ -380,6 +380,8 @@ def test_parameter_checks_raise_for_discrete_outputs_by_default(output: str):
         checkify.JaxRuntimeError, match="outside its declared value set"
     ):
         function(-1.0)
+    valid = jax.jit(function)(jnp.float32(1.0))
+    jax.tree.map(np.testing.assert_array_equal, valid, function(1.0))
     for mode in ("nan", "raise"):
         mapped = jax.jit(jax.vmap(checkify.checkify(query.compile(checks=mode))))
         error, _ = mapped(jnp.array([1.0, -1.0, 2.0], dtype=jnp.float32))
@@ -606,3 +608,28 @@ def test_plain_jit_of_draw_with_state(law: str):
             ):
                 np.testing.assert_array_equal(batch[i], ref)
                 np.testing.assert_array_equal(one, ref)
+
+
+@pytest.mark.parametrize(
+    "output", ["get(rand(Poisson(s), state), 1)", "rand(Poisson(s), state)"]
+)
+def test_discrete_jit_preserves_valid_checkified_lanes(output: str):
+    with jax.enable_x64():
+        draw = flatppl(f"""
+            s = external(reals)
+            state = rnginit(0)
+            inputs = (state, s)
+            outputs = {output}
+        """).compile(autodiff=False)
+        key = jnp.array([1729, 0], dtype=jnp.uint64)
+        points = jnp.array([2.0, -1.0, 3.0], dtype=jnp.float32)
+        mapped = jax.jit(jax.vmap(checkify.checkify(draw), (None, 0)))
+        error, samples = mapped(key, points)
+        assert "at mapped index 1" in error.get()
+        for i in [0, 2]:
+            result = jax.jit(draw)(key, points[i])
+            jax.tree.map(
+                lambda batch, ref: np.testing.assert_array_equal(batch[i], ref),
+                samples,
+                result,
+            )

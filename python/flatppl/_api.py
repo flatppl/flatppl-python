@@ -1058,9 +1058,9 @@ class Module:
                 score. Use :meth:`prepare_likelihood` to bind live inputs.
             checks: How a failed assertion or an invalid distribution parameter
                 reports. The default ``"nan"`` marks floating results and their
-                derivatives with NaN. Samples with a returned RNG state support
-                plain JIT for these checks. A failed discrete draw raises on
-                the host. Other discrete results and ``"raise"`` use ``checkify``.
+                derivatives with NaN. With integer or Boolean results,
+                it raises on the host under plain JIT or reports the error
+                through ``checkify``. The ``"raise"`` mode uses ``checkify``.
                 Index, solve and seed checks raise in both modes. See
                 :doc:`/jax`.
 

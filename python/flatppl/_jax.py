@@ -14,10 +14,13 @@ from typing import Any, Literal, cast
 import jax
 import jax.numpy as jnp
 import numpy as np
+from jax._src import checkify as checkify_rules
 from jax.core import ShapedArray, Tracer
 from jax.custom_batching import custom_vmap
 from jax.custom_derivatives import SymbolicZero
 from jax.experimental import checkify, io_callback
+from jax.extend import core
+from jax.interpreters import batching, mlir
 from jax.typing import DTypeLike
 from numpy.typing import NDArray
 
@@ -205,27 +208,66 @@ def _batch_status_for_check(
     return _status_for_check(status), in_batched[0]
 
 
+def _identity[T](value: T) -> T:
+    return value
+
+
+def _lower_host_status(ctx: Any, status: Any) -> list[Any]:
+    return [status]
+
+
+# JAX 0.12 has no public checkify rule registration. Register a pure
+# identity on our own primitive. Under checkify the user check carries the
+# error, so the host must not raise and discard the other mapped results.
+_host_status = core.Primitive("flatppl_host_status")
+_host_status.def_impl(_identity)  # pyright: ignore[reportUnknownMemberType]
+_host_status.def_abstract_eval(_identity)  # pyright: ignore[reportUnknownMemberType]
+mlir.register_lowering(_host_status, _lower_host_status)  # pyright: ignore[reportUnknownMemberType]
+batching.defvectorized(_host_status)  # pyright: ignore[reportUnknownMemberType]
+
+
+def _discharge_host_status(
+    ctx: Any, error: Any, enabled: Any, status: jax.Array
+) -> tuple[Any, jax.Array]:
+    return error, status * 0 if checkify.user_checks <= enabled else status
+
+
+checkify_rules.error_checks[_host_status] = _discharge_host_status  # pyright: ignore[reportUnknownMemberType]
+
+
+def _check_discrete(status: jax.Array) -> None:
+    status = _status_for_check(status)
+    if not isinstance(status, Tracer):
+        _check_status(status)
+        return
+    checkify.debug_check(  # pyright: ignore[reportUnknownMemberType]
+        jnp.all(status != PARAMETER_OUTSIDE_SET),
+        "FlatPPL assertion failed or a distribution parameter is outside its declared value set",
+    )
+    _check_discrete_host(_host_status.bind(status))  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]
+
+
 @custom_vmap
-def _check_draw(status: jax.Array) -> None:
-    """Only a failed discrete draw needs the host. A valid call stays on device."""
+def _check_discrete_host(status: jax.Array) -> None:
+    """Only a failed call with a discrete result needs the host."""
     jax.lax.cond(  # pyright: ignore[reportUnknownMemberType]
         jnp.any(status == PARAMETER_OUTSIDE_SET),
-        lambda: io_callback(_failed_draw, None),
+        lambda: io_callback(_failed_discrete, None),
         lambda: None,
     )
 
 
-@_check_draw.def_vmap
-def _batch_check_draw(
+@_check_discrete_host.def_vmap
+def _batch_check_discrete_host(
     size: int, in_batched: tuple[bool], status: jax.Array
 ) -> tuple[None, None]:
     # Map the status, not the conditional effect. Empty maps have no calls.
     if size:
-        _check_draw(status)
+        _check_discrete_host(status)
     return None, None
 
 
-def _failed_draw() -> None:
+def _failed_discrete() -> None:
     raise ValueError(
         "FlatPPL assertion failed or a distribution parameter is outside its declared value set"
     )
@@ -712,8 +754,8 @@ class CompiledFunction:
     :meth:`flatppl.Module.compile` returns instances. Calls take the query's inputs
     and return its outputs as described in :doc:`/values`. The function works
     under ``jax.jit``, ``jax.grad``, ``jax.vmap`` and sharding; see
-    :doc:`/jax`. Wrap queries with runtime checks in ``checkify.checkify``
-    before ``jax.jit``, except when all checks report failures as NaN.
+    :doc:`/jax`. Default domain checks support plain ``jax.jit``.
+    For other runtime errors use ``checkify.checkify`` before ``jax.jit``.
 
     Attributes:
         stablehlo: The emitted StableHLO text of the unbatched query.
@@ -736,7 +778,7 @@ class CompiledFunction:
     _requires_x64: bool = field(repr=False)
     _gradient: bool = field(repr=False)
     _check_index: int | None = field(repr=False)
-    _draw_index: int | None = field(repr=False)
+    _discrete_index: int | None = field(repr=False)
     _summaries: tuple[jax.Array, ...] = field(repr=False)
 
     def __init__(
@@ -783,7 +825,7 @@ class CompiledFunction:
             len(summaries),
             target == "gpu",
         )
-        nan_index = check_index = draw_index = None
+        nan_index = check_index = discrete_index = None
         if status := exported.get("runtime_status"):
             codes = set(status.get("codes", range(1, 10)))
             # The next RNG state accompanies the sample. It has no NaN
@@ -797,12 +839,8 @@ class CompiledFunction:
             ):
                 nan_index = status["index"]
                 codes.remove(PARAMETER_OUTSIDE_SET)
-            elif (
-                checks == "nan"
-                and codes == {PARAMETER_OUTSIDE_SET}
-                and len(data) < len(outputs)
-            ):
-                draw_index = status["index"]
+            elif checks == "nan" and codes == {PARAMETER_OUTSIDE_SET}:
+                discrete_index = status["index"]
                 codes.remove(PARAMETER_OUTSIDE_SET)
             if codes:
                 check_index = status["index"]
@@ -830,7 +868,7 @@ class CompiledFunction:
         object.__setattr__(self, "_requires_x64", requires_x64)
         object.__setattr__(self, "_gradient", gradient)
         object.__setattr__(self, "_check_index", check_index)
-        object.__setattr__(self, "_draw_index", draw_index)
+        object.__setattr__(self, "_discrete_index", discrete_index)
         object.__setattr__(self, "_summaries", summaries)
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
@@ -891,8 +929,8 @@ class CompiledFunction:
             # integer tangent for it. It has no derivative.
             status = jax.lax.stop_gradient(result[self._check_index])
             _check_status(_status_for_check(status))
-        if self._draw_index is not None:
-            _check_draw(jax.lax.stop_gradient(result[self._draw_index]))
+        if self._discrete_index is not None:
+            _check_discrete(jax.lax.stop_gradient(result[self._discrete_index]))
         return _unpack(self.schema["output"], result)
 
     def stats(self) -> Mapping[str, int]:

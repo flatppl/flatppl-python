@@ -161,10 +161,10 @@ controls how you receive that failure.
 - `checks="nan"` (the default) returns NaN for floating values and their
   derivatives. A floating sample can return its next RNG state under plain
   `jax.jit`. Discard that state if the sample fails.
-  For a discrete sample with a returned RNG state, a failed call raises
-  through a host callback. Valid samples stay on the device.
-  Other integer or Boolean results require `checkify` because they cannot
-  represent NaN.
+  Integer and Boolean results cannot represent NaN. For these results,
+  a failed parameter check raises on the host under plain `jax.jit`.
+  Valid calls stay on the device. With `checkify`, the error identifies
+  the failed lane and the other lanes keep their results.
 - `checks="raise"` reports failures through `checkify`, including for samplers.
   Use this mode to inspect an error per lane.
 

@@ -633,3 +633,40 @@ def test_discrete_jit_preserves_valid_checkified_lanes(output: str):
                 samples,
                 result,
             )
+
+
+def test_mapped_control_flow_can_use_a_discrete_query():
+    query = flatppl("""
+        s = external(reals)
+        inputs = s
+        outputs = (logdensityof(Normal(0.0, s), 0.3), s > 1.0)
+    """).compile(autodiff=False)
+    points = jnp.array([0.75, 1.25, 2.0], dtype=jnp.float32)
+
+    def evaluate(x: jax.Array) -> tuple[jax.Array, jax.Array]:
+        def step(value: jax.Array) -> jax.Array:
+            return jax.lax.cond(query(value)[1], lambda v: v - 1, lambda v: v, value)
+
+        y = jax.lax.while_loop(lambda v: query(v)[1], step, x)
+        return jax.lax.switch((x > 1).astype(jnp.int32), (query, query), y)
+
+    ref = jax.vmap(query)(jnp.array([0.75, 0.25, 1.0], dtype=jnp.float32))
+    result = jax.jit(jax.vmap(evaluate))(points)
+    error, checked = jax.jit(jax.vmap(checkify.checkify(evaluate)))(points)
+    error.throw()
+    for actual in [checked, result]:
+        jax.tree.map(np.testing.assert_array_equal, actual, ref)
+
+
+def test_discrete_failure_reaches_the_caller_under_plain_jit():
+    query = flatppl("""
+        s = external(reals)
+        inputs = s
+        outputs = (logdensityof(Normal(0.0, s), 0.3), s > 1.0)
+    """).compile(autodiff=False)
+    evaluate = jax.jit(lambda s: query(s)[1])
+    assert bool(evaluate(jnp.float32(2.0)))
+    with pytest.raises(
+        (ValueError, jax.errors.JaxRuntimeError), match="FlatPPL assertion failed"
+    ):
+        evaluate(jnp.float32(-1.0)).block_until_ready()

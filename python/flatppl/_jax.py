@@ -14,11 +14,9 @@ from typing import Any, Literal, cast
 import jax
 import jax.numpy as jnp
 import numpy as np
-from jax._src import checkify as checkify_rules
 from jax.core import ShapedArray, Tracer
 from jax.custom_batching import custom_vmap
 from jax.custom_derivatives import SymbolicZero
-from jax.experimental import checkify, io_callback
 from jax.extend import core
 from jax.interpreters import batching, mlir
 from jax.typing import DTypeLike
@@ -208,68 +206,124 @@ def _batch_status_for_check(
     return _status_for_check(status), in_batched[0]
 
 
-def _identity[T](value: T) -> T:
+def _identity[T](value: T, *_: Any) -> T:
     return value
 
 
-def _lower_host_status(ctx: Any, status: Any) -> list[Any]:
-    return [status]
+# A pure data dependency keeps valid calls on JAX's fast dispatch path.
+# Batch the status before branching so mapped control flow and empty batches
+# do not call the error handler for a valid result.
+def _checked_status(status: jax.Array, *_: jax.Array) -> jax.Array:
+    from ._status import failed
+
+    return jax.lax.cond(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+        jnp.any(status == PARAMETER_OUTSIDE_SET), failed, _identity, status
+    )
 
 
-# JAX 0.12 has no public checkify rule registration. Register a pure
-# identity on our own primitive. Under checkify the user check carries the
-# error, so the host must not raise and discard the other mapped results.
 _host_status = core.Primitive("flatppl_host_status")
-_host_status.def_impl(_identity)  # pyright: ignore[reportUnknownMemberType]
+_host_status.def_impl(_checked_status)  # pyright: ignore[reportUnknownMemberType]
 _host_status.def_abstract_eval(_identity)  # pyright: ignore[reportUnknownMemberType]
-mlir.register_lowering(_host_status, _lower_host_status)  # pyright: ignore[reportUnknownMemberType]
-batching.defvectorized(_host_status)  # pyright: ignore[reportUnknownMemberType]
+mlir.register_lowering(  # pyright: ignore[reportUnknownMemberType]
+    _host_status,
+    mlir.lower_fun(_checked_status, multiple_results=False),  # pyright: ignore[reportUnknownMemberType]
+)
+
+
+def _batch_host_status(
+    args: tuple[jax.Array, ...], dims: tuple[int | None, ...]
+) -> tuple[jax.Array, int | None]:
+    # If the sampler reduced the batch, consume its scalar here.
+    # Checkify before batching instead reads the first (lane) status.
+    return _bind_status(args[-1]), dims[-1]
+
+
+batching.primitive_batchers[_host_status] = _batch_host_status
 
 
 def _discharge_host_status(
-    ctx: Any, error: Any, enabled: Any, status: jax.Array
+    ctx: Any, error: Any, enabled: Any, status: jax.Array, *batch: jax.Array
 ) -> tuple[Any, jax.Array]:
-    return error, status * 0 if checkify.user_checks <= enabled else status
+    from ._status import MESSAGE
+
+    if checkify_rules.user_checks <= enabled:
+        exc = checkify_rules.FailedCheckError(checkify_rules.get_traceback(), MESSAGE)  # pyright: ignore[reportUnknownArgumentType]
+        error = checkify_rules.assert_func(
+            ctx, error, jnp.any(status == PARAMETER_OUTSIDE_SET), exc
+        )
+        # The error object carries the failure. Preserve the valid lanes.
+        return error, jnp.zeros_like(status)  # pyright: ignore[reportUnknownMemberType]
+    return error, _bind_status(status, *batch)
 
 
-checkify_rules.error_checks[_host_status] = _discharge_host_status  # pyright: ignore[reportUnknownMemberType]
+# JAX exposes no public registration API for checkify. Only this extra
+# transform needs its rule table. Plain compiled calls use the lowering.
+try:
+    from jax._src import checkify as checkify_rules
+except ImportError:
+    pass
+else:
+    if all(
+        hasattr(checkify_rules, name)
+        for name in (
+            "error_checks",
+            "user_checks",
+            "assert_func",
+            "FailedCheckError",
+            "get_traceback",
+        )
+    ):
+        checkify_rules.error_checks[_host_status] = _discharge_host_status  # pyright: ignore[reportUnknownMemberType]
 
 
-def _check_discrete(status: jax.Array) -> None:
+def _bind_status(status: jax.Array, *batch: jax.Array) -> jax.Array:
+    return cast(jax.Array, _host_status.bind(status, *batch))  # pyright: ignore[reportUnknownMemberType]
+
+
+def _mapped_draw(call: _Call, index: int, dtype: str) -> _Call:
+    # Plain jit needs one failure bit. Accumulate it alongside the
+    # sampler state instead of writing and reducing an array of statuses.
+    # A mapped checkify still consumes the original status of each lane.
+    @custom_vmap
+    def draw(*args: jax.Array) -> tuple[jax.Array, ...]:
+        result = call(*args)
+        return *result, result[index]
+
+    @draw.def_vmap
+    def batch(size: int, mapped: tuple[bool, ...], *args: jax.Array):
+        def step(
+            code: jax.Array, values: tuple[jax.Array, ...]
+        ) -> tuple[jax.Array, tuple[jax.Array, ...]]:
+            cells = iter(values)
+            inputs = (
+                next(cells) if flag else arg
+                for flag, arg in zip(mapped, args, strict=True)
+            )
+            result = call(*inputs)
+            return jnp.maximum(code, result[index]), result
+
+        rows = tuple(arg for flag, arg in zip(mapped, args, strict=True) if flag)
+        initial = jnp.zeros((), dtype=dtype)  # pyright: ignore[reportUnknownMemberType]
+        code, result = jax.lax.scan(step, initial, rows, length=size)
+        return (*result, code), (True,) * len(result) + (False,)
+
+    return draw
+
+
+def _check_discrete(
+    status: jax.Array, values: tuple[jax.Array, ...], *batch: jax.Array
+) -> tuple[jax.Array, ...]:
     status = _status_for_check(status)
     if not isinstance(status, Tracer):
         _check_status(status)
-        return
-    checkify.debug_check(  # pyright: ignore[reportUnknownMemberType]
-        jnp.all(status != PARAMETER_OUTSIDE_SET),
-        "FlatPPL assertion failed or a distribution parameter is outside its declared value set",
-    )
-    _check_discrete_host(_host_status.bind(status))  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]
+        return values
+    code = _bind_status(cast(jax.Array, status), *batch)
 
+    def invalid(xs: tuple[jax.Array, ...]) -> tuple[jax.Array, ...]:
+        return tuple(jnp.zeros_like(x) for x in xs)  # pyright: ignore[reportUnknownMemberType]
 
-@custom_vmap
-def _check_discrete_host(status: jax.Array) -> None:
-    """Only a failed call with a discrete result needs the host."""
-    jax.lax.cond(  # pyright: ignore[reportUnknownMemberType]
-        jnp.any(status == PARAMETER_OUTSIDE_SET),
-        lambda: io_callback(_failed_discrete, None),
-        lambda: None,
-    )
-
-
-@_check_discrete_host.def_vmap
-def _batch_check_discrete_host(
-    size: int, in_batched: tuple[bool], status: jax.Array
-) -> tuple[None, None]:
-    # Map the status, not the conditional effect. Empty maps have no calls.
-    if size:
-        _check_discrete_host(status)
-    return None, None
-
-
-def _failed_discrete() -> None:
-    raise ValueError(
-        "FlatPPL assertion failed or a distribution parameter is outside its declared value set"
+    return jax.lax.cond(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+        code == PARAMETER_OUTSIDE_SET, invalid, _identity, values
     )
 
 
@@ -700,6 +754,8 @@ def _mask_parameters(
 
 
 def _check_status(error: jax.Array) -> None:
+    from jax.experimental import checkify
+
     checkify.check(jnp.all(error != 1), "FlatPPL index out of range")  # pyright: ignore[reportUnknownMemberType]
     checkify.check(  # pyright: ignore[reportUnknownMemberType]
         jnp.all(error != 2),
@@ -863,6 +919,14 @@ class CompiledFunction:
             )
         else:
             evaluate = partial(call, nan_index)
+        if (
+            status is not None
+            and discrete_index is not None
+            and not autodiff
+            and target == "cpu"
+            and any(item["value_type"] == "rngstate" for item in inputs)
+        ):
+            evaluate = _mapped_draw(evaluate, discrete_index, status["dtype"])
         object.__setattr__(self, "_call", evaluate)
         object.__setattr__(self, "_input_count", len(inputs))
         object.__setattr__(self, "_requires_x64", requires_x64)
@@ -930,7 +994,11 @@ class CompiledFunction:
             status = jax.lax.stop_gradient(result[self._check_index])
             _check_status(_status_for_check(status))
         if self._discrete_index is not None:
-            _check_discrete(jax.lax.stop_gradient(result[self._discrete_index]))
+            result = _check_discrete(
+                jax.lax.stop_gradient(result[self._discrete_index]),
+                result[: self._discrete_index],
+                *result[self._discrete_index + 1 :],
+            )
         return _unpack(self.schema["output"], result)
 
     def stats(self) -> Mapping[str, int]:

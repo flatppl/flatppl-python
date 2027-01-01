@@ -162,9 +162,9 @@ controls how you receive that failure.
   derivatives. A floating sample can return its next RNG state under plain
   `jax.jit`. Discard that state if the sample fails.
   Integer and Boolean results cannot represent NaN. For these results,
-  a failed parameter check raises on the host under plain `jax.jit`.
-  Valid calls stay on the device. With `checkify`, the error identifies
-  the failed lane and the other lanes keep their results.
+  plain `jax.jit` calls an XLA error handler only on failure. Valid calls
+  stay on the device. With `checkify`, the error identifies the failed
+  lane and the other lanes keep their results.
 - `checks="raise"` reports failures through `checkify`, including for samplers.
   Use this mode to inspect an error per lane.
 
@@ -222,7 +222,9 @@ print(float(value))
 The same pattern wraps gradients, mapped calls, or a complete sampling loop.
 For BlackJAX, wrap the function containing initialization and all steps, then
 call `error.throw()` after it returns. Do not consume outputs from a failed call.
-Checks add no Python callbacks inside the compiled computation.
+With `checkify`, checks return an error value without calling Python.
+Use `vmap(checkify.checkify(f))` when only one branch of a mapped
+conditional accepts a given input. JAX can evaluate both branches.
 
 For batched BlackJAX chains, checkify each complete chain before mapping:
 `jax.jit(jax.vmap(checkify.checkify(run_chain)))`. NUTS contains `while` loops,

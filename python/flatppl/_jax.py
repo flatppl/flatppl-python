@@ -17,7 +17,7 @@ import numpy as np
 from jax.core import ShapedArray, Tracer
 from jax.custom_batching import custom_vmap
 from jax.custom_derivatives import SymbolicZero
-from jax.experimental import checkify
+from jax.experimental import checkify, io_callback
 from jax.typing import DTypeLike
 from numpy.typing import NDArray
 
@@ -203,6 +203,32 @@ def _batch_status_for_check(
         shape = status.shape[1:] if in_batched[0] else status.shape
         return jnp.zeros(shape, dtype=status.dtype), False  # pyright: ignore[reportUnknownMemberType]
     return _status_for_check(status), in_batched[0]
+
+
+@custom_vmap
+def _check_draw(status: jax.Array) -> None:
+    """Only a failed discrete draw needs the host. A valid call stays on device."""
+    jax.lax.cond(  # pyright: ignore[reportUnknownMemberType]
+        jnp.any(status == PARAMETER_OUTSIDE_SET),
+        lambda: io_callback(_failed_draw, None),
+        lambda: None,
+    )
+
+
+@_check_draw.def_vmap
+def _batch_check_draw(
+    size: int, in_batched: tuple[bool], status: jax.Array
+) -> tuple[None, None]:
+    # Map the status, not the conditional effect. Empty maps have no calls.
+    if size:
+        _check_draw(status)
+    return None, None
+
+
+def _failed_draw() -> None:
+    raise ValueError(
+        "FlatPPL assertion failed or a distribution parameter is outside its declared value set"
+    )
 
 
 def _split_complex(values: Iterable[jax.Array]) -> tuple[jax.Array, ...]:
@@ -584,7 +610,12 @@ def _nan_where(invalid: jax.Array, leaf: jax.Array, *inputs: jax.Array) -> jax.A
     if not jnp.issubdtype(leaf.dtype, jnp.inexact):
         return leaf
     mask = jnp.reshape(invalid, invalid.shape + (1,) * (leaf.ndim - invalid.ndim))
-    return jnp.where(mask, jnp.nan, leaf)
+    missing = (
+        complex(np.nan, np.nan)
+        if jnp.issubdtype(leaf.dtype, jnp.complexfloating)
+        else jnp.nan
+    )
+    return jnp.where(mask, missing, leaf)
 
 
 @partial(_nan_where.defjvp, symbolic_zeros=True)  # pyright: ignore[reportArgumentType]
@@ -594,16 +625,22 @@ def _nan_derivative(
     # Differentiating where(invalid, NaN, value) gives a zero gradient
     # on failure. Invalidate every active partial, even for a constant
     # output. The source AD route already masks its exported partials.
-    invalid, leaf, *_ = primals
+    invalid, leaf, *inputs = primals
     value = _nan_where(*primals)
     tangent = tangents[1]
     if isinstance(tangent, SymbolicZero):
         tangent = jnp.zeros_like(leaf)  # pyright: ignore[reportUnknownMemberType]
-    bad = jnp.where(invalid, jnp.nan, 0).astype(leaf.dtype)
+    # The coefficient itself has invalid partials on failure. Keeping its
+    # dependence on the inputs also masks mixed and higher derivatives.
+    zero = jnp.zeros(invalid.shape, leaf.dtype)  # pyright: ignore[reportUnknownMemberType]
+    bad = _nan_where(invalid, zero, *inputs)
     for direction in tangents[2:]:
         if isinstance(direction, SymbolicZero) or direction.dtype == jax.dtypes.float0:
             continue
-        active = jnp.sum(jnp.where(invalid, direction.real, 0))
+        component = direction.real
+        if jnp.issubdtype(direction.dtype, jnp.complexfloating):
+            component = component + direction.imag
+        active = jnp.sum(jnp.where(invalid, component, 0))
         tangent = tangent + bad * active.astype(leaf.dtype)
     return value, tangent
 
@@ -699,6 +736,7 @@ class CompiledFunction:
     _requires_x64: bool = field(repr=False)
     _gradient: bool = field(repr=False)
     _check_index: int | None = field(repr=False)
+    _draw_index: int | None = field(repr=False)
     _summaries: tuple[jax.Array, ...] = field(repr=False)
 
     def __init__(
@@ -745,17 +783,26 @@ class CompiledFunction:
             len(summaries),
             target == "gpu",
         )
-        nan_index = check_index = None
+        nan_index = check_index = draw_index = None
         if status := exported.get("runtime_status"):
             codes = set(status.get("codes", range(1, 10)))
-            # One status covers the whole call. Every result must be able
-            # to carry NaN before we can clear that status.
+            # The next RNG state accompanies the sample. It has no NaN
+            # representation and cannot by itself signal a failed draw.
+            data = [x for x in outputs if x["value_type"] != "rngstate"]
             if (
                 checks == "nan"
                 and PARAMETER_OUTSIDE_SET in codes
-                and all(np.dtype(x["dtype"]).kind in "fc" for x in outputs)
+                and data
+                and all(np.dtype(x["dtype"]).kind in "fc" for x in data)
             ):
                 nan_index = status["index"]
+                codes.remove(PARAMETER_OUTSIDE_SET)
+            elif (
+                checks == "nan"
+                and codes == {PARAMETER_OUTSIDE_SET}
+                and len(data) < len(outputs)
+            ):
+                draw_index = status["index"]
                 codes.remove(PARAMETER_OUTSIDE_SET)
             if codes:
                 check_index = status["index"]
@@ -783,6 +830,7 @@ class CompiledFunction:
         object.__setattr__(self, "_requires_x64", requires_x64)
         object.__setattr__(self, "_gradient", gradient)
         object.__setattr__(self, "_check_index", check_index)
+        object.__setattr__(self, "_draw_index", draw_index)
         object.__setattr__(self, "_summaries", summaries)
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
@@ -839,7 +887,12 @@ class CompiledFunction:
             _pack(item["value"], values[item["name"]], leaves, item["name"])
         result = self._call(*leaves, *self._summaries)
         if self._check_index is not None:
-            _check_status(_status_for_check(result[self._check_index]))
+            # The status is discrete even if a nested AD rule returns an
+            # integer tangent for it. It has no derivative.
+            status = jax.lax.stop_gradient(result[self._check_index])
+            _check_status(_status_for_check(status))
+        if self._draw_index is not None:
+            _check_draw(jax.lax.stop_gradient(result[self._draw_index]))
         return _unpack(self.schema["output"], result)
 
     def stats(self) -> Mapping[str, int]:

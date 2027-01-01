@@ -154,18 +154,19 @@ seeds and `bincounts` bin edges, which must be strictly increasing, on the devic
 A valid density of `-inf` remains a normal result. Quantiles propagate NaN
 probabilities; inverse-uniform transports reject NaN uniform variates.
 
-Queries also check each distribution parameter against the value set the spec
-declares for it, such as `sigma = elementof(posreals)` for `Normal`. The
-`checks` option of {meth}`~flatppl.Module.compile` selects how a parameter
-outside its set reports:
+A failed `checked` assertion and a distribution parameter outside its declared set
+both report status 9. The `checks` option of {meth}`~flatppl.Module.compile`
+controls how you receive that failure.
 
-- `checks="nan"` (the default) returns NaN for values and gradients when all
-  outputs are real or complex. This lets a sampler reject the proposal without
-  `checkify`.
-  If any output contains integers or booleans, including an RNG state, the
-  whole call reports the error through `checkify` because those values cannot
+- `checks="nan"` (the default) returns NaN for floating values and their
+  derivatives. A floating sample can return its next RNG state under plain
+  `jax.jit`. Discard that state if the sample fails.
+  For a discrete sample with a returned RNG state, a failed call raises
+  through a host callback. Valid samples stay on the device.
+  Other integer or Boolean results require `checkify` because they cannot
   represent NaN.
-- `checks="raise"` reports it through `checkify` like the other checks.
+- `checks="raise"` reports failures through `checkify`, including for samplers.
+  Use this mode to inspect an error per lane.
 
 NaN parameters propagate in both modes. A parameter that a transform keeps in
 its set, such as `exp(a)` for a scale, or a constant needs no runtime check.

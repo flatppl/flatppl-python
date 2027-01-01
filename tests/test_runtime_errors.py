@@ -558,3 +558,51 @@ def test_random_walk_rejects_proposals_outside_a_parameter_set():
     assert outside.sum() > 0
     assert not np.any(np.asarray(accepted)[outside])
     assert np.all(np.asarray(positions) > 0)
+
+
+@pytest.mark.parametrize("autodiff", [True, "source"])
+def test_failed_parameter_masks_the_full_hessian(autodiff: Literal[True, "source"]):
+    query = flatppl("""
+        s = elementof(reals)
+        x = elementof(reals)
+        inputs = (s, x)
+        outputs = logdensityof(Normal(0.0, s), x)
+    """)
+    point = jnp.float32(2), jnp.float32(1)
+    for checks in ("nan", "raise"):
+        score = query.compile(autodiff=autodiff, checks=checks)
+        evaluate = jax.jit(checkify.checkify(jax.hessian(score, (0, 1))))
+        error, hessian = evaluate(*point)
+        error.throw()
+        np.testing.assert_allclose(hessian, [[0.0625, 0.25], [0.25, -0.25]])
+        error, hessian = evaluate(-point[0], point[1])
+        if checks == "raise":
+            with pytest.raises(checkify.JaxRuntimeError, match="outside"):
+                error.throw()
+        else:
+            error.throw()
+            assert np.isnan(hessian).all()
+
+
+@pytest.mark.parametrize(
+    "law", ["Normal(0.0, s)", "iid(Normal(0.0, s), 3)", "Poisson(s)"]
+)
+def test_plain_jit_of_draw_with_state(law: str):
+    with jax.enable_x64():
+        sample = flatppl(f"""
+            s = external(reals)
+            state = rnginit(0)
+            inputs = (state, s)
+            outputs = rand({law}, state)
+        """).compile(autodiff=False)
+        key = jnp.array([1729, 0], dtype=jnp.uint64)
+        points = jnp.array([2.0, 3.0], dtype=jnp.float32)
+        mapped = jax.jit(jax.vmap(sample, (None, 0)))
+        results = mapped(key, points)
+        for i, p in enumerate(points):
+            expected = sample(key, p)
+            for batch, one, ref in zip(
+                results, jax.jit(sample)(key, p), expected, strict=True
+            ):
+                np.testing.assert_array_equal(batch[i], ref)
+                np.testing.assert_array_equal(one, ref)

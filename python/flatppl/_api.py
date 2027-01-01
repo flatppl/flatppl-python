@@ -1056,12 +1056,11 @@ class Module:
             prepare_fixed_data: Compute eligible summaries of fixed data once
                 at compilation. With ``False``, reductions run inside the
                 score. Use :meth:`prepare_likelihood` to bind live inputs.
-            checks: How a distribution parameter outside its declared value
-                set, such as ``sigma <= 0`` for ``Normal``, reports. ``"nan"``
-                returns NaN when all outputs are real or complex, so a sampler
-                can reject the point without ``checkify``. If any output contains
-                integers or booleans, it behaves like ``"raise"``, which reports
-                the error through ``checkify``.
+            checks: How a failed assertion or an invalid distribution parameter
+                reports. The default ``"nan"`` marks floating results and their
+                derivatives with NaN. Samples with a returned RNG state support
+                plain JIT for these checks. A failed discrete draw raises on
+                the host. Other discrete results and ``"raise"`` use ``checkify``.
                 Index, solve and seed checks raise in both modes. See
                 :doc:`/jax`.
 

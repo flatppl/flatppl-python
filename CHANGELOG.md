@@ -110,6 +110,11 @@ tagged release.
 
 ### Changed
 
+- The default parameter checks also cover failed assertions. They mark
+  derivatives with NaN through higher orders. Integer and Boolean results
+  report errors through `checkify`. Samplers that return the RNG state still
+  support plain JIT. Invalid discrete draws raise on the host.
+
 - Categorical log densities and gradients stay finite when a softmax
   probability rounds to zero. Direct probability inputs keep their simplex
   checks.

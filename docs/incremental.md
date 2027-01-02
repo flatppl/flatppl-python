@@ -82,7 +82,15 @@ uses the inline score so that calls retain their usual runtime checks.
 A compiled query reads live observations on every call. To reuse one dataset,
 call `preparation, online, names = query.prepare_likelihood("y")` and run the
 preparation each time the dataset changes. The online query accepts the
-summaries and the remaining inputs. Binomial evidence retains the observed
+summaries and the remaining inputs. For example, use
+`prepared = preparation.compile(autodiff=False)(y)` and
+`score = online.compile()(a, *prepared)` for a single remaining input `a`.
+Pass the whole preparation result, including any status. A failed preparation
+gives a NaN score by default. With `checks="status"` the score returns the
+preparation error code. With `checks="raise"` it reports the error through
+`checkify`.
+
+Binomial evidence retains the observed
 allocation. If both the trial count and observations change between datasets,
 prepare both with `query.prepare_likelihood("n", "y")` and pass that trial
 count wherever the online query requests it. Ordinary unnormalized Binomial

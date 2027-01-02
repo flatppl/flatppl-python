@@ -133,3 +133,42 @@ def test_preparing_mutated_poisson_counts_recomputes_allocation_and_support() ->
             )
             assert float(score(shape, *split)) == pytest.approx(expected, abs=2e-12)
             assert float(score(shape, *impossible)) == -math.inf
+
+
+@pytest.mark.parametrize("rate", ["a", "exp(a)"])
+def test_online_score_accepts_preparation_status(rate: str) -> None:
+    query = flatppl(f"""
+        a = elementof(reals)
+        y = external(cartpow(integers, 4))
+        inputs = (a, y)
+        outputs = logdensityof(iid(Poisson({rate}), 4), y)
+    """)
+    preparation, online, names = query.prepare_likelihood("y")
+    summary = preparation.compile(autodiff=False)([1, 2, 0, 3])
+    score = online.compile()
+    values, status = summary
+    assert len(values) == len(names) and status == 0
+    expected = query.compile(sufficient_statistics=False)(2.0, [1, 2, 0, 3])
+    np.testing.assert_allclose(score(2.0, *summary), expected, rtol=2e-6)
+    assert np.isnan(jax.jit(score)(2.0, values, 9))
+    _, code = online.compile(checks="status")(2.0, values, 9)
+    assert code == 9
+
+
+def test_preparation_failure_masks_real_fields_and_preserves_status() -> None:
+    query = flatppl("""
+        p = elementof(reals)
+        y = external(cartpow(integers, 6))
+        lp = logdensityof(iid(Poisson(exp(p)), 6), y)
+        inputs = (p, y)
+        outputs = record(lp = lp, ok = p > 0.0)
+    """)
+    preparation, online, _ = query.prepare_likelihood("y")
+    summary = preparation.compile(autodiff=False)([1, 1, 1, 2, 3, 3])
+    score = jax.jit(online.compile())
+    valid, code = score(0.5, *summary)
+    assert code == 0 and valid["ok"]
+    expected = 5.5 - 6 * math.exp(0.5) - math.log(72)
+    assert float(valid["lp"]) == pytest.approx(expected, abs=1e-6)
+    invalid, code = score(0.5, summary[0], 9)
+    assert code == 9 and np.isnan(invalid["lp"])

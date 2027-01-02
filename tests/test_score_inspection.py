@@ -175,3 +175,22 @@ post=bayesupdate(likelihoodof(K,2.0),P)
     assert draws["beta"] == [1.0, 3.0, 7.0]
     with pytest.raises(ValueError, match="varying"):
         inspector.scan("alpha", draws=draws, fixed={"alpha": 1.0})
+
+
+@pytest.mark.parametrize(
+    ("prior", "quantity"), [("Poisson(m)", "m"), ("Normal(0.0, 1.0)", "flag")]
+)
+def test_scan_discrete_prior_or_projection(prior: str, quantity: str) -> None:
+    model = flatppl(f"""
+        m ~ Gamma(3.0, 1.0)
+        t ~ {prior}
+        y ~ Normal(m + t, 1.0)
+        K = kernelof(y, m=m, t=t)
+        P = lawof(record(m=m, t=t))
+        post = bayesupdate(likelihoodof(K, 2.5), P)
+        flag = logdensityof(Normal(0.0,m), 0.3) < -2.0
+    """)
+    result = Inspector(model, "post").scan(
+        quantity, vary="m", seed=3, prior_draws=10, count=5
+    )
+    assert np.isfinite(result.total.delta).any()

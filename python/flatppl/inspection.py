@@ -16,6 +16,7 @@ import numpy.typing as npt
 
 from ._api import Module, flatppl, native_call
 from ._inference import _limits, _measure_query  # pyright: ignore[reportPrivateUsage]
+from ._jax import PARAMETER_OUTSIDE_SET, _check_status  # pyright: ignore[reportPrivateUsage]
 from ._query import _domain  # pyright: ignore[reportPrivateUsage]
 
 type Array = npt.NDArray[np.float64]
@@ -299,11 +300,19 @@ class Inspector:
             )
             query = model._derived_module(project)  # pyright: ignore[reportPrivateUsage]
             with jax.enable_x64():
-                self._outputs[key] = query.compile(dtype="float64", autodiff=False)
+                self._outputs[key] = query.compile(
+                    dtype="float64", autodiff=False, checks="status"
+                )
 
         def run(p: Point) -> float:
             with jax.enable_x64():
-                return _scalar(self._outputs[key](dict(p)), ix)
+                value, code = self._outputs[key](dict(p))
+                # The scan probes the endpoints before choosing its grid.
+                if int(code) == PARAMETER_OUTSIDE_SET:
+                    return math.nan
+                if int(code):
+                    _check_status(code)
+                return _scalar(value, ix)
 
         return run
 
@@ -320,7 +329,7 @@ class Inspector:
             context=context,
         )
         with jax.enable_x64():
-            draw = query.compile(dtype="float64", autodiff=False)
+            draw = query.compile(dtype="float64", autodiff=False, checks="raise")
             return [draw(seed + i)[0] for i in range(count)]
 
     def reweight(

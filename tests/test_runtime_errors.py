@@ -733,3 +733,37 @@ def test_status_of_a_query_without_checks():
     query = flatppl("x = elementof(reals)\ninputs = x\noutputs = x + 1.0")
     result, status = jax.jit(query.compile(checks="status"))(jnp.float32(1.0))
     assert result == 2 and status == 0
+
+
+@pytest.mark.parametrize("ad", [True, "source"])
+def test_failed_mixed_query_masks_floating_derivatives_and_keeps_status(
+    ad: bool | Literal["source"],
+) -> None:
+    query = flatppl("""
+        s = elementof(reals)
+        x = elementof(reals)
+        inputs = (s,x)
+        outputs = record(lp = logdensityof(Normal(0.0,s),x), ok = s > 0.0)
+    """).compile(autodiff=ad)
+    v = jnp.array([-1.0, 1.0])
+    result, status = jax.jit(query)(*v)
+    assert status == 9 and np.isnan(result["lp"])
+
+    def score(p: jax.Array) -> jax.Array:
+        return query(*p)[0]["lp"]
+
+    assert np.isnan(jax.grad(score)(v)).all()
+    assert np.isnan(jax.hessian(score)(v)).all()
+    np.testing.assert_allclose(jax.grad(score)(-v), [0, 1])
+
+
+def test_failed_mixed_draw_masks_sample_and_keeps_status():
+    sample = flatppl("""
+        s = elementof(reals)
+        inputs = s
+        y = get(rand(Normal(0.0, s), rnginit(0)), 1)
+        outputs = record(y = y, big = s > 1.0)
+    """).compile(autodiff=False)
+    result, status = jax.jit(jax.vmap(sample))(jnp.array([2.0, -1.0]))
+    np.testing.assert_array_equal(status, [0, 9])
+    np.testing.assert_array_equal(np.isnan(result["y"]), [False, True])

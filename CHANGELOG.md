@@ -114,6 +114,8 @@ tagged release.
   derivatives with NaN through higher orders.
 - **Breaking:** When a compiled query can report status 9 and returns an
   integer or Boolean, it now returns `(output, status)` by default.
+  The status reports all failures, including index errors on direct calls.
+  Floating fields and their derivatives still become NaN on status 9.
   This includes records and tuples with discrete fields. Check
   `function.returns_status` or request a pair with `checks="status"`.
   Use `checks="raise"` with `checkify` for strict errors.

@@ -502,11 +502,13 @@ class Module:
         *,
         gradient: bool = False,
         _fixed_data: _FixedData | None = None,
+        _summary_count: int = 0,
     ) -> None:
         self._native = native
         self._context = context
         # A gradient query keeps the flag through `set` and `slice`.
         self._gradient = gradient
+        self._summary_count = _summary_count
         self._formula: FormulaView | None = None
         self._exports: dict[_ExportKey, Export] = {}
         self._compiled: dict[tuple[int, int, bool, str, bool], CompiledFunction] = {}
@@ -992,7 +994,9 @@ class Module:
 
         Compile both returned modules with the same dtype. Run preparation
         once per data binding. Pass its outputs as the appended score inputs,
-        in the returned summary-name order. Data needed by other outputs
+        in the returned summary-name order. If preparation returns a status
+        pair, pass both parts with ``score(*inputs, *prepared)``. The score
+        propagates a preparation failure. Data needed by other outputs
         remains a score input. Unsupported factors retain their ordinary form.
 
         Args:
@@ -1015,7 +1019,7 @@ class Module:
         )
         return (
             Module(preparation, self._context),
-            Module(score, self._context),
+            Module(score, self._context, _summary_count=len(names)),
             tuple(names),
         )
 
@@ -1184,6 +1188,7 @@ class Module:
             exported,
             target=target_name,
             summaries=summaries,
+            summary_count=self._summary_count,
             autodiff=autodiff is True,
             export_derivative=export_derivative if use_source else None,
             export_batch=export_batch,

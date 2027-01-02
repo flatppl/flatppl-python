@@ -150,7 +150,9 @@ with finite static interval bounds and fixed finite bin edges.
 
 Queries check dynamic indices, real-to-integer conversions, quantile
 probabilities, singular linear solves, inverse-uniform transport inputs, RNG
-seeds and `bincounts` bin edges, which must be strictly increasing, on the device. Invalid values raise descriptive errors on direct calls.
+seeds and `bincounts` bin edges, which must be strictly increasing, on the device.
+Direct calls that return a status report these errors through that status.
+Other direct calls raise a descriptive error.
 A valid density of `-inf` remains a normal result. Quantiles propagate NaN
 probabilities; inverse-uniform transports reject NaN uniform variates.
 
@@ -163,6 +165,8 @@ controls how you receive that failure.
   `jax.jit`. Discard that state if the sample fails.
   If status 9 is possible and any output is an integer or Boolean, the
   default returns `(output, status)`. This includes records and tuples.
+  A failed parameter check still marks the floating fields and derivatives with NaN.
+  Read the status for every failure, including index errors (code 1).
   Inspect `function.returns_status` before calling the function.
 - `checks="status"` always returns `(output, status)`, even for floating
   queries and queries with no runtime checks. Zero means success.

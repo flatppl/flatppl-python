@@ -839,14 +839,15 @@ class CompiledFunction:
         # A likelihood preparation can produce (summaries, status).
         # Only the matching online module accepts this grouped suffix.
         prepared_status = None
-        if (
-            self._summary_count
-            and len(args) == len(fields) - self._summary_count + 2
-            and isinstance(args[-2], tuple)
-            and len(cast(tuple[Any, ...], args[-2])) == self._summary_count
-        ):
-            prepared_status = jax.lax.stop_gradient(jnp.int32(args[-1]))
-            args = (*args[:-2], *cast(tuple[Any, ...], args[-2]))
+        if self._summary_count and len(args) == len(fields) - self._summary_count + 2:
+            # A single summary is itself a scalar or array, not a tuple.
+            if isinstance(args[-2], tuple):
+                summaries = cast(tuple[Any, ...], args[-2])
+            else:
+                summaries = (args[-2],)
+            if len(summaries) == self._summary_count:
+                prepared_status = jax.lax.stop_gradient(jnp.int32(args[-1]))
+                args = (*args[:-2], *summaries)
         if len(args) > len(fields):
             raise TypeError(
                 f"expected {len(fields)} inputs, got {len(args)} positional arguments"

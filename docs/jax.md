@@ -165,6 +165,9 @@ controls how you receive that failure.
   `jax.jit`. Discard that state if the sample fails.
   If status 9 is possible and any output is an integer or Boolean, the
   default returns `(output, status)`. This includes records and tuples.
+  An online score from `prepare_likelihood` with an integer or Boolean field
+  also returns this pair, even when both programs have no checks.
+  This lets the score report a failure from the preparation.
   A failed parameter check still marks the floating fields and derivatives with NaN.
   Read the status for every failure, including index errors (code 1).
   Inspect `function.returns_status` before calling the function.

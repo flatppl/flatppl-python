@@ -80,15 +80,25 @@ summaries. It is `None` for an inline score. A failed preparation check also
 uses the inline score so that calls retain their usual runtime checks.
 
 A compiled query reads live observations on every call. To reuse one dataset,
-call `preparation, online, names = query.prepare_likelihood("y")` and run the
-preparation each time the dataset changes. The online query accepts the
-summaries and the remaining inputs. For example, use
-`prepared = preparation.compile(autodiff=False)(y)` and
-`score = online.compile()(a, *prepared)` for a single remaining input `a`.
-Pass the whole preparation result, including any status. A failed preparation
+run the preparation each time the dataset changes. For a score with one
+remaining input `a`, pass the summaries in the order of `names`.
+
+```python
+preparation, online, names = query.prepare_likelihood("y")
+prepare = preparation.compile(autodiff=False)
+score = online.compile()
+prepared = prepare(y)
+args = prepared if prepare.returns_status or len(names) > 1 else (prepared,)
+value = score(a, *args)
+```
+
+Pass a single scalar or array as one argument. Pass both parts of a
+status pair, even for one summary. Use the same arguments after `set()`
+or a Normal coordinate transform. A failed preparation
 gives a NaN score by default. With `checks="status"` the score returns the
 preparation error code. With `checks="raise"` it reports the error through
-`checkify`.
+`checkify`. An online score with an integer or Boolean field returns
+`(output, status)` by default, even when both programs have no checks.
 
 Binomial evidence retains the observed
 allocation. If both the trial count and observations change between datasets,

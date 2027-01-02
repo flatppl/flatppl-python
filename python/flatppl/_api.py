@@ -502,13 +502,13 @@ class Module:
         *,
         gradient: bool = False,
         _fixed_data: _FixedData | None = None,
-        _summary_count: int = 0,
+        _summary_names: tuple[str, ...] = (),
     ) -> None:
         self._native = native
         self._context = context
         # A gradient query keeps the flag through `set` and `slice`.
         self._gradient = gradient
-        self._summary_count = _summary_count
+        self._summary_names = _summary_names
         self._formula: FormulaView | None = None
         self._exports: dict[_ExportKey, Export] = {}
         self._compiled: dict[tuple[int, int, bool, str, bool], CompiledFunction] = {}
@@ -681,7 +681,12 @@ class Module:
         return self._formula
 
     def _derived_module(self, native: _native.Module) -> Module:
-        module = Module(native, self._context, gradient=self._gradient)
+        module = Module(
+            native,
+            self._context,
+            gradient=self._gradient,
+            _summary_names=self._summary_names,
+        )
         if self._formula is not None:
             module._formula = replace(self._formula, module=module)
         return module
@@ -831,6 +836,7 @@ class Module:
         query = flatppl(source, context=self._context)
         query._gradient = gradient
         query._fixed_data = self._fixed_data
+        query._summary_names = self._summary_names
         return query
 
     def graph(self) -> Graph:
@@ -994,8 +1000,9 @@ class Module:
 
         Compile both returned modules with the same dtype. Run preparation
         once per data binding. Pass its outputs as the appended score inputs,
-        in the returned summary-name order. If preparation returns a status
-        pair, pass both parts with ``score(*inputs, *prepared)``. The score
+        in the returned summary-name order. Pass a single summary without
+        a status as ``score(*inputs, prepared)``. For multiple summaries or
+        any status pair, use ``score(*inputs, *prepared)``. The score
         propagates a preparation failure. Data needed by other outputs
         remains a score input. Unsupported factors retain their ordinary form.
 
@@ -1019,7 +1026,7 @@ class Module:
         )
         return (
             Module(preparation, self._context),
-            Module(score, self._context, _summary_count=len(names)),
+            Module(score, self._context, _summary_names=tuple(names)),
             tuple(names),
         )
 
@@ -1064,7 +1071,9 @@ class Module:
                 reports. The default ``"nan"`` marks floating results and their
                 derivatives with NaN. If the query can fail this check and
                 returns an integer or Boolean, the default result is a pair
-                ``(output, status)``. The ``"status"`` mode always returns
+                ``(output, status)``. Prepared scores with integer or Boolean
+                fields also return this pair, even without runtime checks.
+                The ``"status"`` mode always returns
                 this pair. Discard the output when the status is nonzero.
                 Use ``"raise"`` for strict errors via ``checkify``.
                 See :doc:`/jax`.
@@ -1184,11 +1193,20 @@ class Module:
         def export_derivative(steps: Derivatives, batch: Batch | None) -> Export:
             return export(prepare, batch, steps)
 
+        # A derived query can bind or drop some of the preparation inputs.
+        # Only accept a grouped result when the full suffix still matches.
+        count = len(self._summary_names)
+        if (
+            count
+            and tuple(item["name"] for item in exported["inputs"][-count:])
+            != self._summary_names
+        ):
+            count = 0
         function = CompiledFunction(
             exported,
             target=target_name,
             summaries=summaries,
-            summary_count=self._summary_count,
+            summary_count=count,
             autodiff=autodiff is True,
             export_derivative=export_derivative if use_source else None,
             export_batch=export_batch,
@@ -1420,7 +1438,12 @@ class Module:
 
             def checked(module: _native.Module) -> CoordinateFunction:
                 return CoordinateFunction(
-                    Module(module, self._context, _fixed_data=self._fixed_data).compile(
+                    Module(
+                        module,
+                        self._context,
+                        _fixed_data=self._fixed_data,
+                        _summary_names=self._summary_names,
+                    ).compile(
                         dtype=dtype,
                         autodiff=autodiff,
                         integration=integration,
@@ -1503,7 +1526,12 @@ class Module:
             self._chart_modules.setdefault(
                 key,
                 tuple(
-                    Module(module, self._context, _fixed_data=self._fixed_data)
+                    Module(
+                        module,
+                        self._context,
+                        _fixed_data=self._fixed_data,
+                        _summary_names=self._summary_names,
+                    )
                     for module in native
                 ),
             )

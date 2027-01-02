@@ -4,6 +4,7 @@ import re
 import jax
 import numpy as np
 import pytest
+from jax.experimental import checkify
 
 from flatppl import Module, flatppl
 
@@ -152,6 +153,60 @@ def test_online_score_accepts_preparation_status(rate: str) -> None:
     np.testing.assert_allclose(score(2.0, *summary), expected, rtol=2e-6)
     assert np.isnan(jax.jit(score)(2.0, values, 9))
     _, code = online.compile(checks="status")(2.0, values, 9)
+    assert code == 9
+
+
+def test_preparation_status_survives_binding_and_normal_coordinates() -> None:
+    query = flatppl("""
+        m = elementof(reals)
+        u = elementof(reals)
+        b = external(reals)
+        y = external(cartpow(integers, 8))
+        inputs = (m, u, b, y)
+        prior = logdensityof(Normal(m, 0.5), u)
+        outputs = prior + logdensityof(iid(Poisson(exp(u + b)), 8), y)
+    """)
+    preparation, online, _ = query.prepare_likelihood("y")
+    data = [0, 1, 1, 1, 2, 2, 2, 3]
+    prepared = preparation.compile(autodiff=False)(data)
+    bound = online.set(b=0.3)
+    m, u, z = 0.05, 0.25, 0.4
+    expected = query.compile(sufficient_statistics=False)(m, u, 0.3, data)
+    score = bound.compile()
+    np.testing.assert_allclose(score(m, u, *prepared), expected, rtol=2e-6)
+    assert np.isnan(score(m, u, prepared[0], 9))
+    target = bound.compile_transformed(normal_coordinate="u", logdensity=True)
+    np.testing.assert_allclose(
+        target.score(m, z, *prepared), expected + math.log(0.5), rtol=2e-6
+    )
+    assert target.forward(m, z, *prepared) == pytest.approx(u)
+    assert target.inverse(m, u, *prepared) == pytest.approx(z)
+    assert target.log_jacobian(m, z, *prepared) == pytest.approx(math.log(0.5))
+    with pytest.raises(checkify.JaxRuntimeError):
+        target.score(m, z, prepared[0], 9)
+
+
+@pytest.mark.parametrize(
+    ("law", "domain"),
+    [("Geometric(a)", "nonnegintegers"), ("Exponential(a)", "reals")],
+)
+def test_single_summary_with_and_without_status(law: str, domain: str) -> None:
+    query = flatppl(f"""
+        a = elementof(reals)
+        y = external(cartpow({domain}, 8))
+        inputs = (a, y)
+        outputs = logdensityof(iid({law}, 8), y)
+    """)
+    prep, online, names = query.prepare_likelihood("y")
+    assert len(names) == 1
+    data = [1, 2] * 4
+    summary = prep.compile(autodiff=False)(data)
+    pair = prep.compile(autodiff=False, checks="status")(data)
+    expected = query.compile(sufficient_statistics=False)(0.4, data)
+    score = online.compile()
+    np.testing.assert_allclose(score(0.4, summary), expected, rtol=2e-6)
+    np.testing.assert_allclose(jax.jit(score)(0.4, *pair), expected, rtol=2e-6)
+    _, code = online.compile(checks="status")(0.4, summary, 9)
     assert code == 9
 
 

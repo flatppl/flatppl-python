@@ -4,6 +4,10 @@ Use `query.compile_transformed(logdensity=True)` for a scalar posterior log
 density with constrained parameters. Rust builds the target and both coordinate
 transforms. JAX executes all four functions through StableHLO.
 
+On the first compile, one shared worker lets Rust emit both scores in
+parallel. This can increase peak memory during compilation. JAX prepares
+fixed data on the calling thread.
+
 | Function | Input → output |
 | --- | --- |
 | `target.constrained` | Model parameters → the original query result |

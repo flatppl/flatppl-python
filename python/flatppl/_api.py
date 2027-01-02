@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from functools import cached_property, partial
 from pathlib import Path
@@ -133,6 +134,11 @@ type _ExportKey = tuple[
     bool,
     bool,
 ]
+
+
+# A single worker overlaps the two score exports on a cold transformed query.
+# Reuse it to bound the number of large native allocation arenas.
+_score_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="flatppl")
 
 
 class _FixedData:
@@ -1019,6 +1025,75 @@ class Module:
             tuple(names),
         )
 
+    def _exporter(
+        self,
+        dtype: DTypeLike,
+        autodiff: _AD,
+        integration: Integration | None,
+        target_name: str,
+        sufficient_statistics: bool,
+        optimize_forward: bool,
+    ) -> Callable[[bool, Batch | None, Derivatives], Export]:
+        from ._jax import float_dtype
+
+        dtype_name = float_dtype(dtype)
+        # Untyped callers can pass any object.
+        if integration is not None and not isinstance(integration, Integration):  # pyright: ignore[reportUnnecessaryIsInstance]
+            raise TypeError("integration must be an Integration instance or None")
+        settings = (
+            None
+            if integration is None
+            else (integration.rtol, integration.atol, integration.max_intervals)
+        )
+
+        # A batching rule needs the native module and its exports. Holding self
+        # here would keep every cached Python callable alive through JAX.
+        native = self._native
+        exports = self._exports
+
+        use_source = autodiff == "source"
+        if use_source and optimize_forward:
+            raise ValueError("optimize_forward requires the Enzyme backend")
+
+        def export(
+            prepare: bool, batch: Batch | None, derivatives: Derivatives
+        ) -> Export:
+            key = (
+                dtype_name,
+                autodiff,
+                derivatives,
+                settings,
+                target_name,
+                batch,
+                sufficient_statistics,
+                prepare,
+            )
+            if key not in exports:
+                emit = (
+                    partial(native.export, derivatives=derivatives)
+                    if use_source
+                    else native.export
+                )
+                result: Export = json.loads(
+                    native_call(
+                        emit,
+                        dtype_name,
+                        autodiff is True,
+                        settings,
+                        batch,
+                        target_name,
+                        sufficient_statistics=sufficient_statistics,
+                        prepare_fixed_data=prepare,
+                    )
+                )
+                if batch is not None:
+                    # Every batch shares the scalar preparation and its values.
+                    result.pop("preparation", None)
+                return exports.setdefault(key, result)
+            return exports[key]
+
+        return export
+
     def compile(
         self,
         *,
@@ -1087,67 +1162,19 @@ class Module:
         """
         import jax
 
-        from ._jax import CompiledFunction, float_dtype, lowering_target
+        from ._jax import CompiledFunction, lowering_target
 
-        dtype_name = float_dtype(dtype)
         target_name = lowering_target(target)
-        # Untyped callers can pass any object.
-        if integration is not None and not isinstance(integration, Integration):  # pyright: ignore[reportUnnecessaryIsInstance]
-            raise TypeError("integration must be an Integration instance or None")
-        settings = (
-            None
-            if integration is None
-            else (integration.rtol, integration.atol, integration.max_intervals)
+        export = self._exporter(
+            dtype,
+            autodiff,
+            integration,
+            target_name,
+            sufficient_statistics,
+            optimize_forward,
         )
-
-        # A batching rule needs the native module and its exports. Holding self
-        # here would keep every cached Python callable alive through JAX.
-        native = self._native
-        exports = self._exports
-
-        use_source = autodiff == "source"
-        if use_source and optimize_forward:
-            raise ValueError("optimize_forward requires the Enzyme backend")
-
-        def export(
-            prepare: bool, batch: Batch | None = None, derivatives: Derivatives = ()
-        ) -> Export:
-            key = (
-                dtype_name,
-                autodiff,
-                derivatives,
-                settings,
-                target_name,
-                batch,
-                sufficient_statistics,
-                prepare,
-            )
-            if key not in exports:
-                emit = (
-                    partial(native.export, derivatives=derivatives)
-                    if use_source
-                    else native.export
-                )
-                result: Export = json.loads(
-                    native_call(
-                        emit,
-                        dtype_name,
-                        autodiff is True,
-                        settings,
-                        batch,
-                        target_name,
-                        sufficient_statistics=sufficient_statistics,
-                        prepare_fixed_data=prepare,
-                    )
-                )
-                if batch is not None:
-                    # Every batch shares the scalar preparation and its values.
-                    result.pop("preparation", None)
-                return exports.setdefault(key, result)
-            return exports[key]
-
         prepare = prepare_fixed_data and sufficient_statistics
-        exported = export(prepare)
+        exported = export(prepare, None, ())
         summaries = ()
         if preparation := exported.get("preparation"):
             bound = self._fixed_data.bind(preparation)
@@ -1155,7 +1182,7 @@ class Module:
                 # The inline score preserves the order and policy of every
                 # runtime check, including checks that depend on live inputs.
                 prepare = False
-                exported = export(prepare)
+                exported = export(prepare, None, ())
             else:
                 summaries = bound
 
@@ -1174,7 +1201,7 @@ class Module:
         def export_batch(
             shape: tuple[int, ...], axes: tuple[tuple[int | None, ...], ...]
         ) -> Export:
-            return export(prepare, (shape, axes))
+            return export(prepare, (shape, axes), ())
 
         def export_derivative(steps: Derivatives, batch: Batch | None) -> Export:
             return export(prepare, batch, steps)
@@ -1184,7 +1211,7 @@ class Module:
             target=target_name,
             summaries=summaries,
             autodiff=autodiff is True,
-            export_derivative=export_derivative if use_source else None,
+            export_derivative=export_derivative if autodiff == "source" else None,
             export_batch=export_batch,
             optimize_forward=optimize_forward,
             gradient=self._gradient,
@@ -1514,9 +1541,35 @@ class Module:
                 prepare_fixed_data=prepare_fixed_data,
             )
 
-        unconstrained, constrain, unconstrain = (
-            compile_module(module) for module in self._chart_modules[key]
-        )
+        # Run only the original Rust export off-thread. JAX tracing, summary
+        # binding and device selection use the caller's context.
+        original = None
+        if not self._exports:
+            from ._jax import lowering_target
+
+            emit = self._exporter(
+                dtype,
+                autodiff,
+                integration,
+                lowering_target(target),
+                sufficient_statistics,
+                optimize_forward,
+            )
+            original = _score_pool.submit(
+                emit, prepare_fixed_data and sufficient_statistics, None, ()
+            )
+        try:
+            unconstrained, constrain, unconstrain = (
+                compile_module(module) for module in self._chart_modules[key]
+            )
+        except BaseException:
+            # Join a running export without masking the chart error.
+            if original is not None and not original.cancel():
+                original.exception()
+            raise
+        # If the worker is still busy with another query, compile here.
+        if original is not None and not original.cancel():
+            original.result()
         return TransformedFunction(
             compile_module(self), unconstrained, constrain, unconstrain
         )

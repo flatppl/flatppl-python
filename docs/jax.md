@@ -197,6 +197,16 @@ _, status = jax.jit(jax.vmap(evaluate))(
 assert status.tolist() == [0, 9]
 ```
 
+If the caller already guarantees valid inputs, it can explicitly discard
+the status inside `jit`. This keeps the original result shape and avoids
+returning a second buffer. The bare result cannot signal a failed check.
+Keep the pair when any input can fail.
+
+```{testcode}
+bare = jax.jit(lambda s: query(s)[0])
+assert bool(bare(jnp.float32(1.0)))
+```
+
 NaN parameters propagate. A parameter that a transform keeps in
 its set, such as `exp(a)` for a scale, or a constant needs no runtime check.
 

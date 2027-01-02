@@ -161,14 +161,43 @@ controls how you receive that failure.
 - `checks="nan"` (the default) returns NaN for floating values and their
   derivatives. A floating sample can return its next RNG state under plain
   `jax.jit`. Discard that state if the sample fails.
-  Integer and Boolean results cannot represent NaN. For these results,
-  plain `jax.jit` calls an XLA error handler only on failure. Valid calls
-  stay on the device. With `checkify`, the error identifies the failed
-  lane and the other lanes keep their results.
+  If status 9 is possible and any output is an integer or Boolean, the
+  default returns `(output, status)`. This includes records and tuples.
+  Inspect `function.returns_status` before calling the function.
+- `checks="status"` always returns `(output, status)`, even for floating
+  queries and queries with no runtime checks. Zero means success.
+  Discard every output and derivative for a lane with a nonzero status.
+  This mode exposes the same device codes that strict checks inspect.
 - `checks="raise"` reports failures through `checkify`, including for samplers.
   Use this mode to inspect an error per lane.
 
-NaN parameters propagate in both modes. A parameter that a transform keeps in
+Carry both parts of the pair through each branch. JAX can execute both
+arms of a mapped conditional. The selection keeps only the chosen status.
+Give a skipped call status zero. In a loop, keep the first nonzero status
+in the carry so later steps cannot erase it. A zero-step loop keeps the
+initial status.
+
+```{testcode}
+import jax
+import jax.numpy as jnp
+from flatppl import flatppl
+
+query = flatppl("""
+    s = external(reals)
+    inputs = s
+    outputs = logdensityof(Normal(0.0, s), 0.3) < 0.0
+""").compile(checks="status")
+
+def evaluate(active, s):
+    return jax.lax.cond(active, query, lambda _: (False, jnp.int32(0)), s)
+
+_, status = jax.jit(jax.vmap(evaluate))(
+    jnp.array([False, True]), jnp.array([-1.0, -1.0], dtype=jnp.float32)
+)
+assert status.tolist() == [0, 9]
+```
+
+NaN parameters propagate. A parameter that a transform keeps in
 its set, such as `exp(a)` for a scale, or a constant needs no runtime check.
 
 ```{testcode}
@@ -221,10 +250,10 @@ print(float(value))
 
 The same pattern wraps gradients, mapped calls, or a complete sampling loop.
 For BlackJAX, wrap the function containing initialization and all steps, then
-call `error.throw()` after it returns. Do not consume outputs from a failed call.
+call `error.throw()` after it returns. Discard the outputs of a failed call.
 With `checkify`, checks return an error value without calling Python.
-Use `vmap(checkify.checkify(f))` when only one branch of a mapped
-conditional accepts a given input. JAX can evaluate both branches.
+For strict errors, compile with `checks="raise"` and use
+`vmap(checkify.checkify(f))` on the whole function.
 
 For batched BlackJAX chains, checkify each complete chain before mapping:
 `jax.jit(jax.vmap(checkify.checkify(run_chain)))`. NUTS contains `while` loops,
@@ -233,7 +262,7 @@ error after the compiled call, as in the
 [complete regression workflow](examples/regression_workflow.rst).
 
 Plain `jax.jit(select)` cannot stage an unhandled check. You can omit
-`checkify` if the query has no runtime checks or all failures produce NaN.
+`checkify` when the query returns a status, has no runtime checks, or masks failures with NaN.
 
 JAX 0.12.0.1 cannot reduce errors from some empty nested maps when differentiation
 encloses the map. Handle an empty batch before that composition, or map the

@@ -1027,7 +1027,7 @@ class Module:
         integration: Integration | None = None,
         optimize_forward: bool = False,
         target: Literal["cpu", "gpu"] | None = None,
-        checks: Literal["nan", "raise"] = "nan",
+        checks: Literal["nan", "raise", "status"] = "nan",
         sufficient_statistics: bool = True,
         prepare_fixed_data: bool = True,
     ) -> CompiledFunction:
@@ -1058,11 +1058,12 @@ class Module:
                 score. Use :meth:`prepare_likelihood` to bind live inputs.
             checks: How a failed assertion or an invalid distribution parameter
                 reports. The default ``"nan"`` marks floating results and their
-                derivatives with NaN. With integer or Boolean results,
-                it raises on the host under plain JIT or reports the error
-                through ``checkify``. The ``"raise"`` mode uses ``checkify``.
-                Index, solve and seed checks raise in both modes. See
-                :doc:`/jax`.
+                derivatives with NaN. If the query can fail this check and
+                returns an integer or Boolean, the default result is a pair
+                ``(output, status)``. The ``"status"`` mode always returns
+                this pair. Discard the output when the status is nonzero.
+                Use ``"raise"`` for strict errors via ``checkify``.
+                See :doc:`/jax`.
 
         Returns:
             The compiled function.
@@ -1071,7 +1072,7 @@ class Module:
             CompilationError: The module does not lower to a query.
             TypeError: ``integration`` is not an :class:`Integration`.
             ValueError: The dtype is unsupported or needs JAX x64, or
-                ``checks`` is neither ``"nan"`` nor ``"raise"``.
+                ``checks`` is not ``"nan"``, ``"raise"`` or ``"status"``.
 
         Example:
             >>> import jax
@@ -1420,7 +1421,7 @@ class Module:
                         integration=integration,
                         optimize_forward=optimize_forward,
                         target=target,
-                        checks=checks,
+                        checks="raise",
                         sufficient_statistics=sufficient_statistics,
                         prepare_fixed_data=prepare_fixed_data,
                     )

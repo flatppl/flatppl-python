@@ -34,7 +34,7 @@ def test_beta_evidence_prepares_the_observed_allocation(law: str, trials: str) -
     data_names = ("n", "y") if trials else ("y",)
     preparation, online, names = query.prepare_likelihood(*data_names)
     with jax.enable_x64():
-        prepare = preparation.compile(dtype="float64", autodiff=False)
+        prepare = preparation.compile(dtype="float64", autodiff=False, checks="raise")
         score = online.compile(dtype="float64")
         assert [f["name"] for f in prepare.schema["inputs"]] == list(data_names)
         inputs = ["a", "n"] if trials else ["a"]
@@ -132,7 +132,7 @@ def test_large_balanced_binomial_allocation_in_float32() -> None:
     preparation, online, _ = query.prepare_likelihood("n", "y")
     k = 1_000_000
     with jax.enable_x64(False):
-        prepare = preparation.compile(dtype="float32", autodiff=False)
+        prepare = preparation.compile(dtype="float32", autodiff=False, checks="raise")
         score = online.compile(dtype="float32", autodiff=False)
         summary = prepare(2 * k, np.full(2, k, dtype=np.int32))
         assert isinstance(summary, tuple)

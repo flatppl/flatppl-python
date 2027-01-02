@@ -117,7 +117,9 @@ def evaluate(
     """Evaluate a prepared response query at one point or over leading draw axes."""
     word_count = 0 if key is None else jax.random.key_data(key).size
     compiled = _query(view, operation, word_count * 4).compile(
-        dtype=dtype, autodiff=operation != "sample"
+        dtype=dtype,
+        autodiff=operation != "sample",
+        checks="raise" if operation == "sample" else "nan",
     )
     arrays, shape = _pack_draws(compiled, draws)
     inputs = (arrays,)

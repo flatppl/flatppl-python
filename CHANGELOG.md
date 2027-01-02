@@ -111,9 +111,12 @@ tagged release.
 ### Changed
 
 - The default parameter checks also cover failed assertions. They mark
-  derivatives with NaN through higher orders. Integer and Boolean results
-  support plain JIT for these checks. Failed calls raise on the host.
-  Under `checkify`, an invalid lane leaves the valid lanes available.
+  derivatives with NaN through higher orders.
+- **Breaking:** When a compiled query can report status 9 and returns an
+  integer or Boolean, it now returns `(output, status)` by default.
+  This includes records and tuples with discrete fields. Check
+  `function.returns_status` or request a pair with `checks="status"`.
+  Use `checks="raise"` with `checkify` for strict errors.
 
 - Categorical log densities and gradients stay finite when a softmax
   probability rounds to zero. Direct probability inputs keep their simplex

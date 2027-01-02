@@ -95,7 +95,9 @@ def test_prepared_evidence_score_has_fixed_size_summaries(
             assert not re.search(rf"tensor<(?:\d+x)*{size}x", score.stablehlo)
 
             if size == 31:
-                prepare = preparation.compile(dtype="float64", autodiff=False)
+                prepare = preparation.compile(
+                    dtype="float64", autodiff=False, checks="raise"
+                )
                 assert [field["name"] for field in prepare.schema["inputs"]] == ["y"]
                 data = np.take(
                     np.asarray(events), np.arange(size) % len(events), axis=0
@@ -114,7 +116,7 @@ def test_preparing_mutated_poisson_counts_recomputes_allocation_and_support() ->
     )
     preparation, online, _ = query.prepare_likelihood("y")
     with jax.enable_x64():
-        prepare = preparation.compile(dtype="float64", autodiff=False)
+        prepare = preparation.compile(dtype="float64", autodiff=False, checks="raise")
         score = online.compile(dtype="float64", autodiff=False)
         data = np.array([0, 2, 0, 0], dtype=np.int64)
         original = summary_args(jax.block_until_ready(prepare(data)))

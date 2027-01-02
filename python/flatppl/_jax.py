@@ -179,6 +179,14 @@ def snapshot_value(schema: Schema, value: Any, path: str) -> Any:
     return _unpack(schema, cast(tuple[jax.Array, ...], tuple(leaves)))
 
 
+def _scalar_integer(schema: Schema) -> bool:
+    return (
+        schema["kind"] == "tensor"
+        and not schema["shape"]
+        and schema["value_type"] == "integer"
+    )
+
+
 def _unpack(schema: Schema, leaves: tuple[jax.Array, ...]) -> Any:
     if schema["kind"] == "tensor":
         return leaves[schema["index"]]
@@ -732,6 +740,7 @@ class CompiledFunction:
         target: Literal["cpu", "gpu"] = "cpu",
         summaries: tuple[jax.Array, ...] = (),
         summary_count: int = 0,
+        is_preparation: bool = False,
         optimize_forward: bool = False,
         gradient: bool = False,
         checks: Literal["nan", "raise", "status"] = "nan",
@@ -742,6 +751,11 @@ class CompiledFunction:
             raise ValueError("JAX requires an export with entry point main")
         source = exported["stablehlo"]
         preparation = exported.get("preparation")
+        # A count and a status can have identical types and values. Keep
+        # their roles distinct in the PyTree, including under jit and vmap.
+        if is_preparation and _scalar_integer(exported["output"]):
+            exported = exported.copy()
+            exported["output"] = {"kind": "tuple", "items": [exported["output"]]}
         schema = freeze(
             {k: v for k, v in exported.items() if k not in ("stablehlo", "preparation")}
         )
@@ -840,9 +854,12 @@ class CompiledFunction:
         # Only the matching online module accepts this grouped suffix.
         prepared_status = None
         if self._summary_count and len(args) == len(fields) - self._summary_count + 2:
-            # A single summary is itself a scalar or array, not a tuple.
             if isinstance(args[-2], tuple):
                 summaries = cast(tuple[Any, ...], args[-2])
+            elif _scalar_integer(fields[-1]["value"]):
+                # Never read an extra positional argument as a count and
+                # the actual count as its status.
+                summaries = ()
             else:
                 summaries = (args[-2],)
             # Check the status before converting it. An extra argument after
@@ -869,6 +886,12 @@ class CompiledFunction:
         missing = [name for name in names if name not in values]
         if missing:
             raise TypeError(f"missing inputs: {', '.join(missing)}")
+        if self._summary_count == 1 and _scalar_integer(fields[-1]["value"]):
+            count = values[names[-1]]
+            if isinstance(count, tuple):
+                group = cast(tuple[Any, ...], count)
+                if len(group) == 1:
+                    values[names[-1]] = group[0]
         if not self._gradient:
             return self._evaluate(values, prepared_status)
         first = names[0]

@@ -92,8 +92,11 @@ args = prepared if prepare.returns_status or len(names) > 1 else (prepared,)
 value = score(a, *args)
 ```
 
-Pass a single scalar or array as one argument. Pass both parts of a
-status pair, even for one summary. Use the same arguments after `set()`
+Pass a single scalar or array as one argument. Preparation returns a lone
+integer count as `(count,)`. With a status, it returns `((count,), code)`.
+Pass this pair as `score(a, *prepared)`. Two bare integers could also
+mean an extra parameter and a count, so the score rejects that form.
+Use the same arguments after `set()`
 or a Normal coordinate transform. A failed preparation
 gives a NaN score by default. With `checks="status"` the score returns the
 preparation error code. With `checks="raise"` it reports the error through

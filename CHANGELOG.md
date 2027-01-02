@@ -110,6 +110,10 @@ tagged release.
 
 ### Changed
 
+- **Breaking:** `prepare_likelihood` groups a single integer summary as
+  `(count,)`. A preparation with a status returns `((count,), code)`.
+  The online score still accepts a bare count without a status.
+
 - The default parameter checks also cover failed assertions. They mark
   derivatives with NaN through higher orders.
 - **Breaking:** When a compiled query can report status 9 and returns an

@@ -233,6 +233,38 @@ def test_bound_score_does_not_consume_a_summary_as_a_status() -> None:
                 call(a, b, summary)
 
 
+@pytest.mark.parametrize("domain,b", [("integers", 1), ("reals", 0.3)])
+def test_prepared_count_and_status_are_distinct(domain: str, b: int | float) -> None:
+    query = flatppl(f"""
+        a = elementof(reals)
+        b = external({domain})
+        y = external(cartpow(booleans, 8))
+        inputs = (a, b, y)
+        outputs = logdensityof(iid(Bernoulli(invlogit(a + b)), 8), y)
+    """)
+    prep, online, _ = query.prepare_likelihood("y")
+    prepare = prep.compile(autodiff=False)
+    pair = prep.compile(autodiff=False, checks="status")
+    bound = online.set(b=b)
+    score = bound.compile()
+    report = bound.compile(checks="status")
+    for data in ([False] * 8, [True] * 3 + [False] * 5):
+        summary = prepare(data)
+        (count,) = summary
+        expected = sum(data) * (0.2 + b) - 8 * np.logaddexp(0, 0.2 + b)
+        for call in (score, jax.jit(score)):
+            for args in [(summary,), (count,), pair(data), (summary, 0)]:
+                np.testing.assert_allclose(call(0.2, *args), expected, rtol=2e-6)
+            for extra in (1, np.int32(1), summary):
+                with pytest.raises(TypeError, match="expected 2 inputs, got 3"):
+                    call(0.2, extra, summary)
+            with pytest.raises(TypeError, match="expected 2 inputs, got 3"):
+                call(0.2, 1, count)
+        assert report(0.2, summary, 9)[1] == 9
+        with pytest.raises(TypeError, match="expected 2 inputs, got 3"):
+            report(0.2, 1, summary)
+
+
 def test_preparation_failure_masks_real_fields_and_preserves_status() -> None:
     query = flatppl("""
         p = elementof(reals)

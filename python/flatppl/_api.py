@@ -503,12 +503,14 @@ class Module:
         gradient: bool = False,
         _fixed_data: _FixedData | None = None,
         _summary_names: tuple[str, ...] = (),
+        _preparation: bool = False,
     ) -> None:
         self._native = native
         self._context = context
         # A gradient query keeps the flag through `set` and `slice`.
         self._gradient = gradient
         self._summary_names = _summary_names
+        self._preparation = _preparation
         self._formula: FormulaView | None = None
         self._exports: dict[_ExportKey, Export] = {}
         self._compiled: dict[tuple[int, int, bool, str, bool], CompiledFunction] = {}
@@ -686,6 +688,7 @@ class Module:
             self._context,
             gradient=self._gradient,
             _summary_names=self._summary_names,
+            _preparation=self._preparation,
         )
         if self._formula is not None:
             module._formula = replace(self._formula, module=module)
@@ -1002,7 +1005,9 @@ class Module:
         once per data binding. Pass its outputs as the appended score inputs,
         in the returned summary-name order. Pass a single summary without
         a status as ``score(*inputs, prepared)``. For multiple summaries or
-        any status pair, use ``score(*inputs, *prepared)``. The score
+        any status pair, use ``score(*inputs, *prepared)``. Preparation
+        groups a lone integer count as ``(count,)`` to distinguish it
+        from a status code. The score
         propagates a preparation failure. Data needed by other outputs
         remains a score input. Unsupported factors retain their ordinary form.
 
@@ -1025,7 +1030,7 @@ class Module:
             list(data_inputs),
         )
         return (
-            Module(preparation, self._context),
+            Module(preparation, self._context, _preparation=True),
             Module(score, self._context, _summary_names=tuple(names)),
             tuple(names),
         )
@@ -1207,6 +1212,7 @@ class Module:
             target=target_name,
             summaries=summaries,
             summary_count=count,
+            is_preparation=self._preparation,
             autodiff=autodiff is True,
             export_derivative=export_derivative if use_source else None,
             export_batch=export_batch,

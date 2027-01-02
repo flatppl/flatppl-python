@@ -110,6 +110,22 @@ tagged release.
 
 ### Changed
 
+- **Breaking:** `prepare_likelihood` groups a single integer summary as
+  `(count,)`. A preparation with a status returns `((count,), code)`.
+  The online score still accepts a bare count without a status.
+
+- The default parameter checks also cover failed assertions. They mark
+  derivatives with NaN through higher orders.
+- **Breaking:** When a compiled query can report status 9 and returns an
+  integer or Boolean, it now returns `(output, status)` by default.
+  An online score from `prepare_likelihood` with an integer or Boolean
+  field also returns this pair, even when both programs have no checks.
+  The status reports all failures, including index errors on direct calls.
+  Floating fields and their derivatives still become NaN on status 9.
+  This includes records and tuples with discrete fields. Check
+  `function.returns_status` or request a pair with `checks="status"`.
+  Use `checks="raise"` with `checkify` for strict errors.
+
 - Categorical log densities and gradients stay finite when a softmax
   probability rounds to zero. Direct probability inputs keep their simplex
   checks.

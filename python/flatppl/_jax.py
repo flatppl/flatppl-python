@@ -17,7 +17,6 @@ import numpy as np
 from jax.core import ShapedArray, Tracer
 from jax.custom_batching import custom_vmap
 from jax.custom_derivatives import SymbolicZero
-from jax.experimental import checkify
 from jax.typing import DTypeLike
 from numpy.typing import NDArray
 
@@ -178,6 +177,14 @@ def snapshot_value(schema: Schema, value: Any, path: str) -> Any:
     leaves: list[jax.Array | None] = [None] * size
     _pack(schema, value, leaves, path, copy_host=True)
     return _unpack(schema, cast(tuple[jax.Array, ...], tuple(leaves)))
+
+
+def _scalar_integer(schema: Schema) -> bool:
+    return (
+        schema["kind"] == "tensor"
+        and not schema["shape"]
+        and schema["value_type"] == "integer"
+    )
 
 
 def _unpack(schema: Schema, leaves: tuple[jax.Array, ...]) -> Any:
@@ -407,7 +414,7 @@ def _compiled_call(
             return (
                 values
                 if status_index is None
-                else _mask_parameters(values, status_index)
+                else _mask_parameters(values, status_index, args if autodiff else ())
             )
 
         program: _Call = jax.jit(evaluate, static_argnums=0)  # pyright: ignore[reportUnknownMemberType]
@@ -578,27 +585,67 @@ def run_preparation(preparation: Export) -> tuple[jax.Array, ...] | None:
 PARAMETER_OUTSIDE_SET = 9
 
 
-def _nan_where(invalid: jax.Array, leaf: jax.Array) -> jax.Array:
+@jax.custom_jvp
+def _nan_where(invalid: jax.Array, leaf: jax.Array, *inputs: jax.Array) -> jax.Array:
     """``leaf`` with NaN in the calls ``invalid`` marks; other kinds unchanged."""
     if not jnp.issubdtype(leaf.dtype, jnp.inexact):
         return leaf
     mask = jnp.reshape(invalid, invalid.shape + (1,) * (leaf.ndim - invalid.ndim))
-    return jnp.where(mask, jnp.nan, leaf)
+    missing = (
+        complex(np.nan, np.nan)
+        if jnp.issubdtype(leaf.dtype, jnp.complexfloating)
+        else jnp.nan
+    )
+    return jnp.where(mask, missing, leaf)
+
+
+@partial(_nan_where.defjvp, symbolic_zeros=True)  # pyright: ignore[reportArgumentType]
+def _nan_derivative(
+    primals: tuple[jax.Array, ...], tangents: tuple[Any, ...]
+) -> tuple[jax.Array, jax.Array]:
+    # Differentiating where(invalid, NaN, value) gives a zero gradient
+    # on failure. Invalidate every active partial, even for a constant
+    # output. The source AD route already masks its exported partials.
+    invalid, leaf, *inputs = primals
+    value = _nan_where(*primals)
+    tangent = tangents[1]
+    if isinstance(tangent, SymbolicZero):
+        tangent = jnp.zeros_like(leaf)  # pyright: ignore[reportUnknownMemberType]
+    # The coefficient itself has invalid partials on failure. Keeping its
+    # dependence on the inputs also masks mixed and higher derivatives.
+    zero = jnp.zeros(invalid.shape, leaf.dtype)  # pyright: ignore[reportUnknownMemberType]
+    bad = _nan_where(invalid, zero, *inputs)
+    for direction in tangents[2:]:
+        if isinstance(direction, SymbolicZero) or direction.dtype == jax.dtypes.float0:
+            continue
+        component = direction.real
+        if jnp.issubdtype(direction.dtype, jnp.complexfloating):
+            component = component + direction.imag
+        active = jnp.sum(jnp.where(invalid, component, 0))
+        tangent = tangent + bad * active.astype(leaf.dtype)
+    return value, tangent
 
 
 def _mask_parameters(
-    values: tuple[jax.Array, ...], status_index: int
+    values: tuple[jax.Array, ...], status_index: int, inputs: tuple[jax.Array, ...] = ()
 ) -> tuple[jax.Array, ...]:
-    invalid = values[status_index] == PARAMETER_OUTSIDE_SET
+    return _mask_floats(values, values[status_index] == PARAMETER_OUTSIDE_SET, inputs)
+
+
+def _mask_floats(
+    values: tuple[jax.Array, ...], invalid: jax.Array, inputs: tuple[jax.Array, ...]
+) -> tuple[jax.Array, ...]:
     return tuple(
-        jnp.where(invalid, 0, value)
-        if i == status_index
-        else _nan_where(invalid, value)
-        for i, value in enumerate(values)
+        value
+        if not jnp.issubdtype(value.dtype, jnp.inexact)
+        else _nan_where(invalid, value, *inputs)
+        for value in values
     )
 
 
 def _check_status(error: jax.Array) -> None:
+    from jax.experimental import checkify
+
     checkify.check(jnp.all(error != 1), "FlatPPL index out of range")  # pyright: ignore[reportUnknownMemberType]
     checkify.check(  # pyright: ignore[reportUnknownMemberType]
         jnp.all(error != 2),
@@ -627,7 +674,7 @@ def _check_status(error: jax.Array) -> None:
     )
     checkify.check(  # pyright: ignore[reportUnknownMemberType]
         jnp.all(error != PARAMETER_OUTSIDE_SET),
-        "FlatPPL distribution parameter is outside its declared value set",
+        "FlatPPL assertion failed or a distribution parameter is outside its declared value set",
     )
     checkify.check(  # pyright: ignore[reportUnknownMemberType]
         jnp.all(error != 10), "FlatPPL numerical algorithm did not converge"
@@ -653,14 +700,14 @@ class CompiledFunction:
     :meth:`flatppl.Module.compile` returns instances. Calls take the query's inputs
     and return its outputs as described in :doc:`/values`. The function works
     under ``jax.jit``, ``jax.grad``, ``jax.vmap`` and sharding; see
-    :doc:`/jax`. Queries with runtime checks other than parameter value sets
-    require ``checkify.checkify`` around the staged computation before
-    ``jax.jit``, as does ``checks="raise"``.
+    :doc:`/jax`. Default domain checks support plain ``jax.jit``.
+    For other runtime errors use ``checkify.checkify`` before ``jax.jit``.
 
     Attributes:
         stablehlo: The emitted StableHLO text of the unbatched query.
         preparation_stablehlo: The zero-input program used to prepare fixed
             data, or ``None`` when the query scores directly.
+        returns_status: Whether calls return an outer pair of output and status.
         schema: A read-only description of the interface with the keys
             ``entry_point``, ``inputs`` (entries with ``name`` and ``value``),
             ``output``, ``multiple_outputs`` and ``output_names``. Each value
@@ -678,6 +725,9 @@ class CompiledFunction:
     _requires_x64: bool = field(repr=False)
     _gradient: bool = field(repr=False)
     _check_index: int | None = field(repr=False)
+    _checks: str = field(repr=False)
+    _summary_count: int = field(repr=False)
+    returns_status: bool
     _summaries: tuple[jax.Array, ...] = field(repr=False)
 
     def __init__(
@@ -689,16 +739,23 @@ class CompiledFunction:
         export_derivative: ExportDerivative | None = None,
         target: Literal["cpu", "gpu"] = "cpu",
         summaries: tuple[jax.Array, ...] = (),
+        summary_count: int = 0,
+        is_preparation: bool = False,
         optimize_forward: bool = False,
         gradient: bool = False,
-        checks: Literal["nan", "raise"] = "nan",
+        checks: Literal["nan", "raise", "status"] = "nan",
     ) -> None:
-        if checks not in ("nan", "raise"):
-            raise ValueError('checks must be "nan" or "raise"')
+        if checks not in ("nan", "raise", "status"):
+            raise ValueError('checks must be "nan", "raise" or "status"')
         if exported["entry_point"] != "main":
             raise ValueError("JAX requires an export with entry point main")
         source = exported["stablehlo"]
         preparation = exported.get("preparation")
+        # A count and a status can have identical types and values. Keep
+        # their roles distinct in the PyTree, including under jit and vmap.
+        if is_preparation and _scalar_integer(exported["output"]):
+            exported = exported.copy()
+            exported["output"] = {"kind": "tuple", "items": [exported["output"]]}
         schema = freeze(
             {k: v for k, v in exported.items() if k not in ("stablehlo", "preparation")}
         )
@@ -725,13 +782,22 @@ class CompiledFunction:
             target == "gpu",
         )
         nan_index = check_index = None
-        if status := exported.get("runtime_status"):
-            codes = set(status.get("codes", range(1, 10)))
-            if checks == "nan" and PARAMETER_OUTSIDE_SET in codes:
-                nan_index = status["index"]
+        returns_status = checks == "status"
+        status = exported.get("runtime_status")
+        codes: set[int] = set(status.get("codes", range(1, 10))) if status else set()
+        if checks == "nan" and (summary_count or PARAMETER_OUTSIDE_SET in codes):
+            # The next RNG state accompanies the sample. It has no NaN
+            # representation and cannot by itself signal a failed draw.
+            data = [x for x in outputs if x["value_type"] != "rngstate"]
+            # A preparation can fail even if the score has no checks.
+            floats = [np.dtype(x["dtype"]).kind in "fc" for x in data]
+            returns_status = not floats or not all(floats)
+            if status and PARAMETER_OUTSIDE_SET in codes:
+                if any(floats):
+                    nan_index = status["index"]
                 codes.remove(PARAMETER_OUTSIDE_SET)
-            if codes:
-                check_index = status["index"]
+        if status and (codes or returns_status):
+            check_index = status["index"]
 
         object.__setattr__(self, "stablehlo", source)
         object.__setattr__(
@@ -756,6 +822,9 @@ class CompiledFunction:
         object.__setattr__(self, "_requires_x64", requires_x64)
         object.__setattr__(self, "_gradient", gradient)
         object.__setattr__(self, "_check_index", check_index)
+        object.__setattr__(self, "_checks", checks)
+        object.__setattr__(self, "_summary_count", summary_count)
+        object.__setattr__(self, "returns_status", returns_status)
         object.__setattr__(self, "_summaries", summaries)
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
@@ -769,7 +838,8 @@ class CompiledFunction:
             An array, or a dict or tuple of arrays, as the query's outputs
             declare. A query built with ``gradient=True`` returns
             ``(outputs, jacobian)`` instead, with the Jacobian of the outputs
-            with respect to the first input.
+            with respect to the first input. When ``returns_status`` is true,
+            the outer pair contains this result and its device status.
 
         Raises:
             TypeError: An input is missing, repeated or unknown, a record or
@@ -780,6 +850,27 @@ class CompiledFunction:
         if self._requires_x64 and not jax.config.x64_enabled:
             raise ValueError("this compiled query requires JAX x64")
         fields = self.schema["inputs"]
+        # A likelihood preparation can produce (summaries, status).
+        # Only the matching online module accepts this grouped suffix.
+        prepared_status = None
+        if self._summary_count and len(args) == len(fields) - self._summary_count + 2:
+            if isinstance(args[-2], tuple):
+                summaries = cast(tuple[Any, ...], args[-2])
+            elif _scalar_integer(fields[-1]["value"]):
+                # Never read an extra positional argument as a count and
+                # the actual count as its status.
+                summaries = ()
+            else:
+                summaries = (args[-2],)
+            # Check the status before converting it. An extra argument after
+            # set() can otherwise turn a real summary into an error code.
+            status = args[-1]
+            if len(summaries) == self._summary_count and (
+                type(status) is int
+                or (getattr(status, "ndim", None) == 0 and status.dtype.kind == "i")
+            ):
+                prepared_status = jax.lax.stop_gradient(jnp.int32(status))
+                args = (*args[:-2], *summaries)
         if len(args) > len(fields):
             raise TypeError(
                 f"expected {len(fields)} inputs, got {len(args)} positional arguments"
@@ -795,25 +886,56 @@ class CompiledFunction:
         missing = [name for name in names if name not in values]
         if missing:
             raise TypeError(f"missing inputs: {', '.join(missing)}")
+        if self._summary_count == 1 and _scalar_integer(fields[-1]["value"]):
+            count = values[names[-1]]
+            if isinstance(count, tuple):
+                group = cast(tuple[Any, ...], count)
+                if len(group) == 1:
+                    values[names[-1]] = group[0]
         if not self._gradient:
-            return self._evaluate(values)
+            return self._evaluate(values, prepared_status)
         first = names[0]
 
         def evaluate(value: Any) -> tuple[Any, Any]:
-            outputs = self._evaluate({**values, first: value})
-            return outputs, outputs
+            outputs = self._evaluate({**values, first: value}, prepared_status)
+            return outputs[0] if self.returns_status else outputs, outputs
 
         jacobian, outputs = jax.jacrev(evaluate, has_aux=True)(values[first])  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+        if self.returns_status:
+            return (outputs[0], jacobian), outputs[1]
         return outputs, jacobian
 
-    def _evaluate(self, values: Mapping[str, Any]) -> Any:
+    def _evaluate(
+        self, values: Mapping[str, Any], prepared_status: jax.Array | None = None
+    ) -> Any:
         leaves: list[jax.Array | None] = [None] * self._input_count
         for item in self.schema["inputs"]:
             _pack(item["value"], values[item["name"]], leaves, item["name"])
         result = self._call(*leaves, *self._summaries)
-        if self._check_index is not None:
-            _check_status(_status_for_check(result[self._check_index]))
-        return _unpack(self.schema["output"], result)
+        if prepared_status is not None and self._checks == "raise":
+            _check_status(_status_for_check(prepared_status))
+        if self._check_index is not None and not self.returns_status:
+            # The status is discrete even if a nested AD rule returns an
+            # integer tangent for it. It has no derivative.
+            status = jax.lax.stop_gradient(result[self._check_index])
+            if self._checks == "nan":
+                status = jnp.where(status == PARAMETER_OUTSIDE_SET, 0, status)
+            _check_status(_status_for_check(status))
+        if prepared_status is not None and self._checks == "nan":
+            result = _mask_floats(
+                result, prepared_status != 0, tuple(x for x in leaves if x is not None)
+            )
+        output = _unpack(self.schema["output"], result)
+        if self.returns_status:
+            code = (
+                jax.lax.stop_gradient(result[self._check_index])
+                if self._check_index is not None
+                else jnp.int32(0)
+            )
+            if prepared_status is not None:
+                code = jnp.where(prepared_status != 0, prepared_status, code)
+            return output, code
+        return output
 
     def stats(self) -> Mapping[str, int]:
         """Count the operations of the unbatched StableHLO program.
@@ -874,6 +996,8 @@ class CompiledFunction:
         outputs = _describe(self.schema["output"])
         if self._gradient:
             outputs = f"({outputs}, jacobian)"
+        if self.returns_status:
+            outputs = f"({outputs}, status)"
         return f"<CompiledFunction ({inputs}) -> {outputs}>"
 
 

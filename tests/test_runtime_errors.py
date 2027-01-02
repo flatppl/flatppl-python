@@ -346,10 +346,11 @@ def test_parameters_outside_their_sets_give_nan_by_default():
     np.testing.assert_allclose(d_mu, z / 1.2, rtol=1e-5)
     np.testing.assert_allclose(d_sigma, (z * z - 1) / 1.2, rtol=1e-5)
     for sigma in (0.0, -1.0):
-        value, _ = value_and_grad(
+        value, (d_mu, d_sigma) = value_and_grad(
             jnp.float32(0.3), jnp.float32(sigma), jnp.float32(0.7)
         )
         assert np.isnan(value)
+        assert np.isnan(d_mu) and np.isnan(d_sigma)
     mapped = jax.jit(jax.vmap(function, in_axes=(None, 0, None)))
     values = mapped(
         jnp.float32(0.3), jnp.array([1.2, -1.0], jnp.float32), jnp.float32(0.7)
@@ -362,6 +363,35 @@ def test_parameters_outside_their_sets_give_nan_by_default():
     ):
         error.throw()
     assert np.isnan(query.compile()(0.3, -1.0, 0.7))
+
+
+@pytest.mark.parametrize("output", ["ifelse(flag, 5, 6)", "flag", "(score, flag)"])
+def test_discrete_outputs_carry_the_parameter_status_by_default(output: str):
+    query = flatppl(f"""
+        sigma = external(reals)
+        inputs = sigma
+        score = logdensityof(Normal(0.0, sigma), 0.0)
+        flag = score < 0.0
+        outputs = {output}
+    """)
+    function = query.compile()
+    assert function.schema["runtime_status"]["codes"] == (9,)
+    assert function.returns_status
+    _, failure = function(-1.0)
+    assert int(failure) == 9
+    points = jnp.array([1.0, -1.0, 2.0], dtype=jnp.float32)
+    strict = query.compile(checks="raise")
+    error, _ = jax.jit(jax.vmap(checkify.checkify(strict)))(points)
+    assert "at mapped index 1" in error.get()
+    for mode in ("nan", "status"):
+        value, code = jax.jit(jax.vmap(query.compile(checks=mode)))(points)
+        np.testing.assert_array_equal(code, [0, 9, 0])
+        for i in (0, 2):
+            jax.tree.map(
+                np.testing.assert_array_equal,
+                jax.tree.map(lambda x: x[i], value),
+                strict(points[i]),
+            )
 
 
 def test_other_checks_still_raise_by_default():
@@ -534,3 +564,206 @@ def test_random_walk_rejects_proposals_outside_a_parameter_set():
     assert outside.sum() > 0
     assert not np.any(np.asarray(accepted)[outside])
     assert np.all(np.asarray(positions) > 0)
+
+
+@pytest.mark.parametrize("autodiff", [True, "source"])
+def test_failed_parameter_masks_the_full_hessian(autodiff: Literal[True, "source"]):
+    query = flatppl("""
+        s = elementof(reals)
+        x = elementof(reals)
+        inputs = (s, x)
+        outputs = logdensityof(Normal(0.0, s), x)
+    """)
+    point = jnp.float32(2), jnp.float32(1)
+    for checks in ("nan", "raise"):
+        score = query.compile(autodiff=autodiff, checks=checks)
+        evaluate = jax.jit(checkify.checkify(jax.hessian(score, (0, 1))))
+        error, hessian = evaluate(*point)
+        error.throw()
+        np.testing.assert_allclose(hessian, [[0.0625, 0.25], [0.25, -0.25]])
+        error, hessian = evaluate(-point[0], point[1])
+        if checks == "raise":
+            with pytest.raises(checkify.JaxRuntimeError, match="outside"):
+                error.throw()
+        else:
+            error.throw()
+            assert np.isnan(hessian).all()
+
+
+@pytest.mark.parametrize(
+    "law", ["Normal(0.0, s)", "iid(Normal(0.0, s), 3)", "Poisson(s)"]
+)
+def test_plain_jit_of_draw_with_state(law: str):
+    with jax.enable_x64():
+        sample = flatppl(f"""
+            s = external(reals)
+            state = rnginit(0)
+            inputs = (state, s)
+            outputs = rand({law}, state)
+        """).compile(autodiff=False)
+        key = jnp.array([1729, 0], dtype=jnp.uint64)
+        points = jnp.array([2.0, 3.0], dtype=jnp.float32)
+        mapped = jax.jit(jax.vmap(sample, (None, 0)))
+        results = mapped(key, points)
+        for i, p in enumerate(points):
+            expected = sample(key, p)
+            jax.tree.map(
+                np.testing.assert_array_equal, jax.jit(sample)(key, p), expected
+            )
+            jax.tree.map(
+                np.testing.assert_array_equal,
+                jax.tree.map(lambda x: x[i], results),
+                expected,
+            )
+
+
+@pytest.mark.parametrize(
+    "output", ["get(rand(Poisson(s), state), 1)", "rand(Poisson(s), state)"]
+)
+def test_discrete_jit_preserves_valid_checkified_lanes(output: str):
+    with jax.enable_x64():
+        query = flatppl(f"""
+            s = external(reals)
+            state = rnginit(0)
+            inputs = (state, s)
+            outputs = {output}
+        """)
+        draw = query.compile(autodiff=False)
+        strict = query.compile(autodiff=False, checks="raise")
+        key = jnp.array([1729, 0], dtype=jnp.uint64)
+        points = jnp.array([2.0, -1.0, 3.0], dtype=jnp.float32)
+        mapped = jax.jit(jax.vmap(checkify.checkify(strict), (None, 0)))
+        error, samples = mapped(key, points)
+        assert "at mapped index 1" in error.get()
+        for i in [0, 2]:
+            result, code = jax.jit(draw)(key, points[i])
+            assert code == 0
+            jax.tree.map(
+                lambda batch, ref: np.testing.assert_array_equal(batch[i], ref),
+                samples,
+                result,
+            )
+
+
+def test_mapped_control_flow_can_use_a_discrete_query():
+    query = flatppl("""
+        s = external(reals)
+        inputs = s
+        outputs = (logdensityof(Normal(0.0, s), 0.3), s > 1.0)
+    """).compile(autodiff=False)
+    points = jnp.array([0.75, 1.25, 2.0], dtype=jnp.float32)
+
+    def evaluate(x: jax.Array) -> tuple[jax.Array, jax.Array]:
+        def step(value: jax.Array) -> jax.Array:
+            return jax.lax.cond(query(value)[0][1], lambda v: v - 1, lambda v: v, value)
+
+        y = jax.lax.while_loop(lambda v: query(v)[0][1], step, x)
+        return jax.lax.switch((x > 1).astype(jnp.int32), (query, query), y)
+
+    ref = jax.vmap(query)(jnp.array([0.75, 0.25, 1.0], dtype=jnp.float32))
+    result = jax.jit(jax.vmap(evaluate))(points)
+    error, checked = jax.jit(jax.vmap(checkify.checkify(evaluate)))(points)
+    error.throw()
+    for actual in [checked, result]:
+        jax.tree.map(np.testing.assert_array_equal, actual, ref)
+
+
+@pytest.mark.parametrize(
+    "output", ["lp", "lp < 0.0", "ifelse(lp < 0.0, 1, 2)", "(lp, s > 0.0)"]
+)
+def test_status_follows_the_selected_result(output: str):
+    query = flatppl(f"""
+        s = external(reals)
+        inputs = s
+        lp = logdensityof(Normal(0.0, s), 0.3)
+        outputs = {output}
+    """)
+    report = query.compile(autodiff=False, checks="status")
+    strict = query.compile(autodiff=False, checks="raise")
+    default = query.compile(autodiff=False)
+    points = jnp.array([1.0, -1.0, -1.0], dtype=jnp.float32)
+    select = jnp.array([True, False, True])
+
+    def choose(call: Any, active: jax.Array, s: jax.Array) -> Any:
+        return jax.lax.cond(active, call, lambda x: call(-x), s)
+
+    _, code = jax.jit(jax.vmap(lambda take, s: choose(report, take, s)))(select, points)
+    np.testing.assert_array_equal(code, [0, 0, 9])
+    errors, _ = jax.jit(
+        jax.vmap(checkify.checkify(lambda take, s: choose(strict, take, s)))
+    )(select, points)
+    assert "at mapped index 2" in errors.get() and "index 1" not in errors.get()
+    if default.returns_status:
+        _, code = jax.jit(jax.vmap(lambda take, s: choose(default, take, s)))(
+            select, points
+        )
+        np.testing.assert_array_equal(code, [0, 0, 9])
+
+    def switch(active: jax.Array, s: jax.Array) -> Any:
+        return jax.lax.switch(
+            active.astype(jnp.int32), (lambda x: report(-x), report), s
+        )
+
+    _, switched = jax.jit(jax.vmap(switch))(select, points)
+    np.testing.assert_array_equal(switched, code)
+
+    def step(carry: Any, pair: Any) -> tuple[Any, Any]:
+        return carry, choose(report, *pair)
+
+    _, (_, scanned) = jax.jit(lambda: jax.lax.scan(step, (), (select, points)))()
+    np.testing.assert_array_equal(scanned, code)
+
+    def loops(n: int | jax.Array, s: jax.Array) -> Any:
+        start = report(-s)
+        counted = jax.lax.fori_loop(0, n, lambda i, c: report(s), start)
+        _, bounded = jax.lax.while_loop(
+            lambda t: t[0] < n, lambda t: (t[0] + 1, report(s)), (0, start)
+        )
+        return counted, bounded
+
+    steps = jnp.array([0, 1, 0])
+    for call in (loops, jax.jit(loops)):
+        for _, status in call(0, points[1]):
+            assert status == 0
+    for _, status in jax.jit(jax.vmap(loops))(steps, -jnp.ones_like(points)):
+        np.testing.assert_array_equal(status, [0, 9, 0])
+
+
+def test_status_of_a_query_without_checks():
+    query = flatppl("x = elementof(reals)\ninputs = x\noutputs = x + 1.0")
+    result, status = jax.jit(query.compile(checks="status"))(jnp.float32(1.0))
+    assert result == 2 and status == 0
+
+
+@pytest.mark.parametrize("ad", [True, "source"])
+def test_failed_mixed_query_masks_floating_derivatives_and_keeps_status(
+    ad: bool | Literal["source"],
+) -> None:
+    query = flatppl("""
+        s = elementof(reals)
+        x = elementof(reals)
+        inputs = (s,x)
+        outputs = record(lp = logdensityof(Normal(0.0,s),x), ok = s > 0.0)
+    """).compile(autodiff=ad)
+    v = jnp.array([-1.0, 1.0])
+    result, status = jax.jit(query)(*v)
+    assert status == 9 and np.isnan(result["lp"])
+
+    def score(p: jax.Array) -> jax.Array:
+        return query(*p)[0]["lp"]
+
+    assert np.isnan(jax.grad(score)(v)).all()
+    assert np.isnan(jax.hessian(score)(v)).all()
+    np.testing.assert_allclose(jax.grad(score)(-v), [0, 1])
+
+
+def test_failed_mixed_draw_masks_sample_and_keeps_status():
+    sample = flatppl("""
+        s = elementof(reals)
+        inputs = s
+        y = get(rand(Normal(0.0, s), rnginit(0)), 1)
+        outputs = record(y = y, big = s > 1.0)
+    """).compile(autodiff=False)
+    result, status = jax.jit(jax.vmap(sample))(jnp.array([2.0, -1.0]))
+    np.testing.assert_array_equal(status, [0, 9])
+    np.testing.assert_array_equal(np.isnan(result["y"]), [False, True])

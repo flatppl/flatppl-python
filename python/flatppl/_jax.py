@@ -845,8 +845,14 @@ class CompiledFunction:
                 summaries = cast(tuple[Any, ...], args[-2])
             else:
                 summaries = (args[-2],)
-            if len(summaries) == self._summary_count:
-                prepared_status = jax.lax.stop_gradient(jnp.int32(args[-1]))
+            # Check the status before converting it. An extra argument after
+            # set() can otherwise turn a real summary into an error code.
+            status = args[-1]
+            if len(summaries) == self._summary_count and (
+                type(status) is int
+                or (getattr(status, "ndim", None) == 0 and status.dtype.kind == "i")
+            ):
+                prepared_status = jax.lax.stop_gradient(jnp.int32(status))
                 args = (*args[:-2], *summaries)
         if len(args) > len(fields):
             raise TypeError(

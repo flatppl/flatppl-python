@@ -210,6 +210,29 @@ def test_single_summary_with_and_without_status(law: str, domain: str) -> None:
     assert code == 9
 
 
+def test_bound_score_does_not_consume_a_summary_as_a_status() -> None:
+    query = flatppl("""
+        a = elementof(reals)
+        b = external(reals)
+        y = external(cartpow(nonnegintegers, 8))
+        inputs = (a, b, y)
+        outputs = logdensityof(iid(Geometric(invlogit(a + b)), 8), y)
+    """)
+    preparation, online, _ = query.prepare_likelihood("y")
+    a, b = 0.2, 0.3
+    score = online.set(b=b).compile()
+    prepare = preparation.compile(autodiff=False)
+    pair = preparation.compile(autodiff=False, checks="status")
+    for data in ([0] * 8, [1] * 8):
+        summary = prepare(data)
+        expected = -8 * np.logaddexp(0, -a - b) - sum(data) * np.logaddexp(0, a + b)
+        for call in (score, jax.jit(score)):
+            np.testing.assert_allclose(call(a, summary), expected, rtol=2e-6)
+            np.testing.assert_allclose(call(a, *pair(data)), expected, rtol=2e-6)
+            with pytest.raises(TypeError, match="expected 2 inputs, got 3"):
+                call(a, b, summary)
+
+
 def test_preparation_failure_masks_real_fields_and_preserves_status() -> None:
     query = flatppl("""
         p = elementof(reals)

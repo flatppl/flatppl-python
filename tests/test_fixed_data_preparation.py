@@ -105,6 +105,27 @@ def test_fixed_regression_moves_qr_out_of_batched_scores_and_gradients(
         )
 
 
+def test_cold_transformed_exports_share_the_callers_fixed_data(tmp_path: Path) -> None:
+    query = regression(tmp_path)
+    device = jax.devices()[-1]
+    with (
+        jax.enable_x64(True),
+        jax.default_device(device),
+        patch("flatppl._jax.run_preparation", wraps=run_preparation) as prepare,
+    ):
+        charts = query.compile_transformed(
+            logdensity=True, dtype="float64", autodiff="source"
+        )
+        assert charts.constrained is query.compile(dtype="float64", autodiff="source")
+        point = {"beta": jnp.array([0.1, 0.8]), "sigma": jnp.array(2.0)}
+        value = charts.constrained(point)
+        free = charts.unconstrained(charts.unconstrain(point))
+        assert value.device == free.device == device
+        assert value.dtype == free.dtype == jnp.float64
+        assert float(free) == pytest.approx(float(value) + math.log(2.0))
+        assert prepare.call_count == 1
+
+
 def test_first_compile_under_jit_prepares_once_per_file_snapshot(
     tmp_path: Path,
 ) -> None:
